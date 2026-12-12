@@ -101,6 +101,7 @@ export const EXTENSION_METHODS = [
   "page.read",
   "page.eval",
   "page.wait",
+  "page.condition",
   "page.upload",
   "page.dialog",
   "session.name",

@@ -6,14 +6,16 @@ import { request } from "node:http";
 import { connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 
 const PORT = 48100 + Math.floor(Math.random() * 500);
 process.env.AGENT_TABS_HOME = mkdtempSync(join(tmpdir(), "agent-tabs-unit-"));
 process.env.AGENT_TABS_PORT = String(PORT);
 /** How long a thread may be gone before the daemon releases its tabs (shortened for tests). */
-const GRACE_MS = 300;
+// Only local loopback events must fit inside the grace period. Production keeps
+// its two-minute default. Negative checks still wait two full periods plus slack.
+const GRACE_MS = 120;
 /** Long enough that a release would have happened by now if one were coming. */
 const PAST_GRACE_MS = GRACE_MS * 2 + 100;
 process.env.AGENT_TABS_RELEASE_AFTER_MS = String(GRACE_MS);
@@ -89,9 +91,6 @@ beforeAll(async () => {
   writeFileSync(OLD_UPLOAD, "old");
   daemon = new Daemon(PORT, process.env.AGENT_TABS_HOME!);
   await daemon.start();
-});
-afterAll(() => {
-  // the process exits with the test runner
 });
 
 describe("daemon auth", () => {
@@ -494,7 +493,7 @@ describe("control page", () => {
 
     // The agent's process ends between turns (in T3 Code it does after each one): while someone
     // watches the thread's tab, the thread keeps it.
-    const released = waitFor(ext, (m) => m.method === "session.release" && m.session.id === "ctl-stream", PAST_GRACE_MS * 2);
+    const released = waitFor(ext, (m) => m.method === "session.release" && m.session.id === "ctl-stream", PAST_GRACE_MS);
     await closeAndWait(client);
     expect(await released).toBeUndefined();
     const releasedAfter = waitFor(ext, (m) => m.method === "session.release" && m.session.id === "ctl-stream", PAST_GRACE_MS * 3);
@@ -664,7 +663,7 @@ describe("hostile or broken peers", () => {
   }
 
   it("survives a request line it cannot parse", async () => {
-    expect(await raw("GET // HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).toMatch(/^HTTP\/1\.1 400/);
+    expect(await raw("GET // HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")).toMatch(/^HTTP\/1\.1 400/);
     await raw("GET // HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
     expect((await (await fetch(`http://127.0.0.1:${PORT}/health`)).json()).name).toBe("agent-tabs");
   });
@@ -702,8 +701,9 @@ describe("hostile or broken peers", () => {
     await new Promise((r) => setTimeout(r, 50));
     stuck.pause(); // stops reading, so it never answers the daemon's ping
     const fresh = await connect("/extension", { origin: `chrome-extension://${EXTENSION_ID}` });
-    fresh.send(JSON.stringify({ type: "hello", role: "extension", protocol: 1, version: "fresh" }));
-    await new Promise((r) => setTimeout(r, 2_500));
+    const admitted = waitFor(fresh, m => m.type === "profile.name", 4_000);
+    fresh.send(JSON.stringify({ type: "profile.hello", role: "extension", protocol: 1, version: "fresh" }));
+    expect(await admitted).toMatchObject({ allowed: true });
     const client = await connect("/client", { authorization: `Bearer ${daemon.token}` });
     const status = next(client);
     client.send(JSON.stringify({ type: "request", id: 1, session: { id: "x", title: "x" }, method: "daemon.status" }));
@@ -745,8 +745,9 @@ describe("Chrome profiles", () => {
   async function profileExtension(profile?: string) {
     const ext = await connect("/extension", ORIGIN);
     const closed = new Promise<number>((resolve) => ext.once("close", (code) => resolve(code)));
-    ext.send(JSON.stringify({ type: "hello", role: "extension", protocol: 1, version: "test", profile }));
-    const turnedAway = await Promise.race([closed, new Promise<undefined>((r) => setTimeout(() => r(undefined), 150))]);
+    const response = next(ext);
+    ext.send(JSON.stringify({ type: "profile.hello", role: "extension", protocol: 1, version: "test", profile }));
+    const turnedAway = (await response).allowed ? undefined : await closed;
     return { ext, turnedAway };
   }
 

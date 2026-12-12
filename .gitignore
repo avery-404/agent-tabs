@@ -4,3 +4,5 @@ extension/dist/
 .cache/
 *.log
 .DS_Store
+
+release/

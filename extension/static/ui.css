@@ -63,3 +63,7 @@ kbd { font: 600 11px ui-monospace, monospace; border: 1px solid var(--line); bor
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field small { font-size: 11px; }
 .field input { padding: 4px 6px; }
+
+#skill { width: 100%; resize: vertical; margin: 6px 0; font: 12px/1.4 ui-monospace, monospace; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+#record-error { color: #c63838; }
+#record-status { margin-bottom: 0; overflow-wrap: anywhere; }

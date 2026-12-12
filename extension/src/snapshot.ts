@@ -80,7 +80,7 @@ export class RefAllocator {
   reset(): void {
     this.byNode.clear();
     this.targets.clear();
-    this.next = 1;
+    // Never reuse a ref from the previous document for a different control.
   }
 }
 

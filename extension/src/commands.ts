@@ -3,6 +3,7 @@
 
 import type { ResponseMessage, SessionInfo, TabInfo } from "../../src/protocol";
 import { attach, busyCount, detach, detachIdle, isAttached, markBusy, onBeforeDetach, onCdpEvent, onDocumentReplaced, send } from "./cdp";
+import { currentRecording } from "./recording";
 import { phoneScreen, type PhoneScreen } from "./phone";
 import { parseKey } from "./keys";
 import {
@@ -19,6 +20,7 @@ import {
   persist,
   placeForNewTab,
   renameSession,
+  sessionForTab,
   setHandback,
   takeInterrupt,
   threadColorHex,
@@ -140,15 +142,27 @@ function tabInfo(tab: chrome.tabs.Tab, s?: Session): TabInfo {
   };
 }
 
-async function waitForLoad(tabId: number, timeoutMs = 15_000): Promise<void> {
-  const start = Date.now();
-  // Give a click a moment to start a navigation before deciding nothing happened.
-  await sleep(150);
-  while (Date.now() - start < timeoutMs) {
-    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-    if (!tab) throw new ActionError("The tab was closed.", "tab_closed");
-    if (tab.status === "complete") return;
-    await sleep(150);
+async function waitForLoad(tabId: number, timeoutMs = 15_000, opening?: string): Promise<void> {
+  // A click may not navigate at all. A newly created tab already has a
+  // destination, so let Chrome tell us as soon as it finishes loading.
+  if (!opening) await sleep(150);
+  let done: () => void;
+  const loaded = new Promise<void>(resolve => { done = resolve; });
+  const check = (tab: chrome.tabs.Tab) => {
+    if (tab.status !== "complete" || tab.pendingUrl) return;
+    if (opening && opening !== "about:blank" && (!tab.url || tab.url === "about:blank")) return;
+    done();
+  };
+  const updated = (id: number, _change: object, tab: chrome.tabs.Tab) => { if (id === tabId) check(tab); };
+  const removed = (id: number) => { if (id === tabId) done(); };
+  chrome.tabs.onUpdated.addListener(updated);
+  chrome.tabs.onRemoved.addListener(removed);
+  try {
+    check(await chrome.tabs.get(tabId));
+    await withDeadline(loaded, timeoutMs, "Page load");
+  } finally {
+    chrome.tabs.onUpdated.removeListener(updated);
+    chrome.tabs.onRemoved.removeListener(removed);
   }
 }
 
@@ -1047,14 +1061,41 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
 
   async "tabs.list"(s, p) {
     await takeInterrupt(s);
-    if (p.scope === "all") {
-      // Only web tabs: browser pages cannot be claimed, so there is no reason to show them.
-      const tabs = await chrome.tabs.query({ windowType: "normal" });
-      const reserved = new Set((await allSessions()).filter(owner => owner.id !== s.id).flatMap(owner => owner.tabIds));
-      return tabs.filter(t => !reserved.has(t.id!) && isWebUrl(t.url || t.pendingUrl || "")).map(t => tabInfo(t, s));
+    const all = p.scope === "all";
+    const tabs = all ? await chrome.tabs.query({ windowType: "normal" })
+      : await Promise.all(s.tabIds.map(id => chrome.tabs.get(id).catch(() => undefined)));
+    const reserved = new Set((await allSessions()).filter(owner => owner.id !== s.id).flatMap(owner => owner.tabIds));
+    const recording = await currentRecording();
+    if (recording?.active) reserved.add(recording.tabId);
+    const available = tabs.filter((t): t is chrome.tabs.Tab => !!t && !reserved.has(t.id!) && (!all || isWebUrl(t.pendingUrl || t.url || "")));
+    const query = String(p.query ?? "").toLowerCase();
+    if (!query) return available.map(t => tabInfo(t, s));
+
+    // Search titles and URLs first. Only inject on request, in small batches, and
+    // return a boolean from the page so its text never leaves the tab.
+    const matches: TabInfo[] = [];
+    const remaining: chrome.tabs.Tab[] = [];
+    for (const t of available) {
+      const info = tabInfo(t, s);
+      if (info.title.toLowerCase().includes(query) || info.url.toLowerCase().includes(query)) matches.push(info);
+      else if (p.content && !t.discarded && t.status === "complete" && !t.pendingUrl && isWebUrl(info.url)) remaining.push(t);
     }
-    const tabs = await Promise.all(s.tabIds.map((id) => chrome.tabs.get(id).catch(() => undefined)));
-    return tabs.filter(Boolean).map((t) => tabInfo(t!, s));
+    for (let i = 0; i < remaining.length; i += 4) {
+      await takeInterrupt(s);
+      const batch = remaining.slice(i, i + 4);
+      const found = await Promise.all(batch.map(async t => {
+        const owner = await sessionForTab(t.id!);
+        if (owner && owner !== s) return false;
+        const [hit] = await chrome.scripting.executeScript({
+          target: { tabId: t.id! },
+          func: (needle, url) => location.href === url && document.body?.innerText.toLowerCase().includes(needle),
+          args: [query, t.url!],
+        }).catch(() => []);
+        return hit?.result;
+      }));
+      batch.forEach((t, index) => { if (found[index]) matches.push(tabInfo(t, s)); });
+    }
+    return matches;
   },
 
   // No permission prompt: if the extension is connected, the tab simply opens, inside this
@@ -1073,7 +1114,7 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
       await chrome.windows.update(windowId, { focused: true }).catch(() => {});
       if (s.groupId !== undefined) await chrome.tabGroups.update(s.groupId, { collapsed: false }).catch(() => {});
     }
-    await waitForLoad(tabId, 15_000).catch(() => {});
+    await waitForLoad(tabId, 15_000, url).catch(() => {});
     // Attaching now lets the agent act at once. A failure is not fatal: the first action
     // attaches again and reports a precise error.
     await attach(tabId).catch(() => {});
@@ -1091,6 +1132,8 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     });
     const url = tab.url || tab.pendingUrl || "";
     if (!isWebUrl(url)) throw new ActionError(notWebPageMessage(url), "restricted");
+    const recording = await currentRecording();
+    if (recording?.active && recording.tabId === tabId) throw new ActionError("The user is recording this tab.", "ownership_conflict");
     await addTab(s, tabId);
     await attach(tabId);
     await showOverlay(tabId, s);
@@ -1522,6 +1565,31 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     const { result, exceptionDetails } = res;
     if (exceptionDetails) throw new ActionError(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return { value: result.value ?? (result.type === "undefined" ? null : result.description) };
+  },
+
+  // A monitor is read-only. It must not attach the debugger, take back a
+  // handed-over tab, or consume the interrupt meant for the next user action.
+  async "page.condition"(s, p) {
+    const tabId = Number(p.tabId);
+    assertOwnsTab(s, tabId);
+    if (s.interrupted || s.handback?.tabId === tabId) throw new ActionError("User took control.", "interrupted");
+    const tab = await chrome.tabs.get(tabId);
+    assertUsableTab(tab);
+    if (tab.status !== "complete") return false;
+    const [check] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: ({ text, selector, urlIncludes, gone }) => {
+        if (document.readyState !== "complete") return false;
+        const node = selector ? document.querySelector(selector) : document.body;
+        const present = !!node && (!selector || !!node.getClientRects().length)
+          && (!text || (node as HTMLElement).innerText?.includes(text))
+          && (!urlIncludes || location.href.includes(urlIncludes));
+        return gone ? !present : !!present;
+      },
+      args: [{ text: p.text, selector: p.selector, urlIncludes: p.urlIncludes, gone: p.gone }],
+    });
+    if (typeof check?.result !== "boolean") throw new ActionError("Could not check the page. Verify the CSS selector.");
+    return check.result;
   },
 
   async "page.wait"(s, p) {

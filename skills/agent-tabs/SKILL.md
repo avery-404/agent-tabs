@@ -16,6 +16,12 @@ Prefer a real API, CLI or MCP integration over the browser when one exists.
 
 The user browser refuses anything that is not a web page: `chrome://` and other browser pages, `chrome-extension://` pages, `devtools://`, `file://` and the Chrome Web Store. Ask the user to do those steps themselves.
 
+## Discovery, changes and recovery
+
+- Reuse a relevant tab with `browser_tabs({scope: "all", query, profile})`. Search titles and URLs first. Use `content: true` only if inspecting page text is in scope. Claim the intended result and verify the account.
+- After a full snapshot, request `changesOnly: true` for small edits. Use a full snapshot after losing context. On `stale_ref` read the returned controls and verify the target. Never blindly retry a submission or an action with an unknown outcome.
+- Start `browser_monitor({action: "start", tab, text})` for a live dashboard or job. Keep the session open, do other work and call `browser_monitor({action: "wait", tab})` once. Check the final state. Cancel watches you no longer need.
+
 ## Loop
 
 1. The tab group is named automatically (after the thread in T3 Code, otherwise after the project folder). Only call `browser_name_session({title})` if the user wants another name.

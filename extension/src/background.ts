@@ -148,7 +148,7 @@ async function scheduleIdleDetach(): Promise<void> {
 }
 
 /** What the daemon's control page calls on the user's behalf, never the agent. */
-const CONTROL_PAGE_METHODS = new Set(["status", "page.peek", "page.frame", "page.stream", "page.input", "session.stop", "session.handback"]);
+const CONTROL_PAGE_METHODS = new Set(["status", "page.condition", "page.peek", "page.frame", "page.stream", "page.input", "session.stop", "session.handback"]);
 
 async function handleRpc(req: RequestMessage): Promise<ResponseMessage> {
   // A request from the daemon proves the connection is up.

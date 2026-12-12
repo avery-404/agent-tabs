@@ -21,6 +21,24 @@
   </section>
 
   <section>
+    <div class="row-head">
+      <h2>Workflow recorder</h2>
+      <button id="record" class="small">Record this tab</button>
+    </div>
+    <p id="record-status" class="muted">Records control labels and actions on this site for up to 15 minutes. Field values are omitted.</p>
+    <div id="review" hidden>
+      <label>Review before saving. Remove private labels.
+        <textarea id="skill" rows="9" spellcheck="false"></textarea>
+      </label>
+      <div class="row-head">
+        <button id="discard" class="ghost small">Discard</button>
+        <button id="download" class="primary small">Save SKILL.md</button>
+      </div>
+    </div>
+    <p id="record-error" role="alert" hidden></p>
+  </section>
+
+  <section>
     <label class="field">
       <span>This Chrome profile's name<br /><small class="muted">Leave blank to use Chrome’s name. To override it, enter a unique name and press Enter.</small></span>
       <input type="text" id="profile" placeholder="Automatic" maxlength="32" autocomplete="off" spellcheck="false" />

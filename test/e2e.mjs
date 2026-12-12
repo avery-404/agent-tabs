@@ -314,6 +314,14 @@ await step("two Chrome profiles keep the same site isolated and refuse ambiguous
     assert.deepEqual(tabs.map(t => t.profile), labels);
     assert.notEqual(tabs[0].tab, tabs[1].tab);
     const evaluate = (t, expression) => agent.call("browser_eval", { tab: t.tab, expression }).then(r => r.value);
+    const find = (query, opts = {}) => agent.call("browser_tabs", { scope: "all", query, ...opts });
+    assert.deepEqual((await find("PAGE TWO")).map(t => t.profile).sort(), [...labels].sort());
+    assert.deepEqual((await find("?profiles", { profile: "Work" })).map(t => t.tab), [tabs[1].tab]);
+    await evaluate(tabs[1], 'document.querySelector("p").textContent = "Deployment 62 complete"');
+    assert.deepEqual(await find("deployment 62"), []);
+    const found = await find("deployment 62", { content: true });
+    assert.deepEqual(found.map(t => t.tab), [tabs[1].tab]);
+    assert.ok(!JSON.stringify(found).includes("Deployment 62 complete"));
     await Promise.all(tabs.map(t => evaluate(t, `document.cookie = "account=${t.profile}"`)));
     assert.deepEqual(await Promise.all(tabs.map(t => evaluate(t, "document.cookie"))), ["account=default", "account=Work"]);
     await assert.rejects(call("browser_claim_tab", { tab: tabs[1].tab }), /ownership_conflict/);
@@ -495,6 +503,31 @@ await step("interactive snapshot is flat and short", async () => {
   assert.ok(lines.every((l) => /\[ref=e\d+\]/.test(l)), s);
 });
 
+await step("snapshot changes preserve refs and omit unchanged content", async () => {
+  const full = (await call("browser_snapshot", { tab })).text;
+  const delta = async opts => (await call("browser_snapshot", { tab, changesOnly: true, ...opts })).text;
+  const same = await delta();
+  assert.match(same, /unchanged/);
+  await call("browser_eval", { tab, expression: 'document.querySelector("#out").textContent = "Pending review"' });
+  const changed = await delta();
+  assert.match(changed, /Pending review/);
+  assert.doesNotMatch(changed, /Go to page two/);
+  assert.ok(changed.length < full.length);
+  assert.match(await delta({ interactive: true }), /button "Send"/);
+  console.log(`Snapshot response characters: full ${full.length}, unchanged ${same.length}, one change ${changed.length}`);
+});
+
+await step("monitor completes while another command runs, cancels and expires", async () => {
+  const monitor = (action, args) => call("browser_monitor", { action, tab, ...args }).then(r => r.json.state);
+  assert.equal(await monitor("start", { selector: "#out", text: "Published" }), "watching");
+  await call("browser_eval", { tab, expression: 'document.querySelector("#out").textContent = "Published"' });
+  assert.equal(await monitor("wait"), "matched");
+  await monitor("start", { text: "Not ready" });
+  assert.equal(await monitor("cancel"), "cancelled");
+  await monitor("start", { text: "Missing job", timeoutMs: 300 });
+  assert.equal(await monitor("wait"), "expired");
+});
+
 await step("type, select, check, submit", async () => {
   await call("browser_type", { tab, ref: refOf(snap, /textbox "Name"/), text: "Ada" });
   await call("browser_select", { tab, ref: refOf(snap, /combobox "Country"/), values: ["Belgium"] });
@@ -557,7 +590,8 @@ await step("covered element fails loudly instead of mis-clicking", async () => {
 });
 
 await step("stale refs are rejected", async () => {
-  await assert.rejects(call("browser_click", { tab, ref: "e999" }), /stale_ref|Unknown ref/);
+  await assert.rejects(call("browser_click", { tab, ref: "e999" }), err =>
+    /stale_ref/.test(err.message) && /button "Hidden behind modal" \[ref=e\d+\]/.test(err.message));
 });
 
 await step("navigating to another origin just works", async () => {
@@ -1021,6 +1055,29 @@ await step("in a background tab, text goes in at once", async () => {
   await call("browser_close_tab", { tab: t });
 });
 
+await step("a lost extension response never replays an action and a read resumes on reconnect", async () => {
+  const t = (await call("browser_open", { url: `${site}/page2.html?disconnect` })).json.tab;
+  const pending = assert.rejects(call("browser_eval", {
+    tab: t, expression: 'document.title = "Action started"; window.runs = (window.runs || 0) + 1; new Promise(resolve => window.finishAction = resolve)',
+  }), /no_extension/);
+  for (let i = 0; ; i++) {
+    if (await inExtension(`chrome.tabs.get(${t}).then(t => t.title === "Action started")`)) break;
+    assert.ok(i < 60, "action did not reach the page");
+    await sleep(50);
+  }
+  const url = await inExtension('chrome.runtime.getContexts({contextTypes:["OFFSCREEN_DOCUMENT"]}).then(list => list[0].documentUrl)');
+  await inExtension("chrome.offscreen.closeDocument()");
+  try {
+    await pending;
+    assert.equal((await call("browser_status")).json.bridge.extensionConnected, false);
+  } finally {
+    await inExtension(`chrome.offscreen.createDocument({ url: ${JSON.stringify(url)}, reasons:["WORKERS"], justification:"Test reconnect" })`);
+  }
+  assert.match((await call("browser_read", { tab: t })).json.text, /Second page/);
+  assert.equal((await call("browser_eval", { tab: t, expression: "window.finishAction(); window.runs" })).json.value, 1);
+  await call("browser_close_tab", { tab: t });
+});
+
 await step("the toolbar icon shows the real connection after Chrome restarts the extension's worker", async () => {
   const badge = () => inExtension("chrome.action.getBadgeText({})");
   assert.equal(await badge(), "", "connected: no badge");
@@ -1218,6 +1275,47 @@ await step("browser_done keeps chosen tabs and closes the rest", async () => {
   assert.ok(pages.some((t) => t.url.endsWith("/form.html")), "kept tab survives");
   assert.ok(before.length >= 2);
   assert.ok(!pages.some((t) => t.url.endsWith("/page2.html")), "other tabs closed");
+});
+
+await step("a user can record and download a skill without recording typed values or query data", async () => {
+  const { targetId: page } = await user.send("Target.createTarget", { url: `${site}/form.html?private-identifier` });
+  const { targetId: popup } = await user.send("Target.createTarget", { url: `chrome-extension://${EXTENSION_ID}/popup.html`, background: true });
+  const ui = expr => user.evalIn(popup, expr);
+  const until = async predicate => {
+    for (let i = 0; i < 80; i++) {
+      if (await predicate().catch(() => false)) return;
+      await sleep(75);
+    }
+    throw new Error("Recorder did not reach expected state: " + await ui('document.querySelector("#record-error").textContent'));
+  };
+  try {
+    await user.send("Target.activateTarget", { targetId: page });
+    await until(() => ui('document.querySelector("#record").dataset.action === "start"'));
+    await ui('document.querySelector("#record").click()');
+    await until(() => ui('document.querySelector("#record").dataset.action === "stop"'));
+    const { sessionId } = await user.send("Target.attachToTarget", { targetId: page, flatten: true });
+    await user.evalIn(page, 'document.querySelector("[name=name]").focus()');
+    await user.send("Input.insertText", { text: "private-value" }, sessionId);
+    const point = await user.evalIn(page, '(() => { const r = document.querySelector("button").getBoundingClientRect(); return {x:r.left+5,y:r.top+5}; })()');
+    for (const type of ["mousePressed", "mouseReleased"]) await user.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 }, sessionId);
+    await user.send("Target.detachFromTarget", { sessionId });
+    await until(() => ui('document.querySelector("#record-status").textContent.includes("2 steps")'));
+    await ui('document.querySelector("#record").click()');
+    await until(() => ui('!document.querySelector("#review").hidden'));
+    await user.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: tmp });
+    await ui('document.querySelector("#download").click()');
+    await until(async () => existsSync(join(tmp, "SKILL.md")));
+    const skill = readFileSync(join(tmp, "SKILL.md"), "utf8");
+    assert.match(skill, /^---\nname: workflow-/);
+    assert.match(skill, /Fill "name"/);
+    assert.match(skill, /Click "Send"/);
+    assert.doesNotMatch(skill, /private-value|private-identifier/);
+    await ui('document.querySelector("#discard").click()');
+    await until(() => ui('document.querySelector("#record").dataset.action === "start"'));
+  } finally {
+    await user.send("Target.closeTarget", { targetId: popup });
+    await user.send("Target.closeTarget", { targetId: page });
+  }
 });
 
 // ---- teardown --------------------------------------------------------------------------

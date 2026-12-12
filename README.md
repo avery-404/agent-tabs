@@ -126,6 +126,26 @@ Agent Tabs reads the caller ID from MCP request metadata (`threadId` or `claudec
 
 **Check your host.** Compare `session.id` from `browser_status` in two subagents. If the IDs match, the host is sharing one session. Use separate threads for isolation. In a shared session, close only your own tab with `browser_close_tab` and leave `browser_done` to the parent.
 
+## Find tabs and follow changes
+
+- Search before navigating. `browser_tabs({scope: "all", query: "deploy"})` finds titles and URLs across connected profiles. Add `profile` to narrow it. With `content: true` the extension also searches rendered text in loaded top-level pages. It skips discarded or inaccessible pages and returns tab metadata, never the matching text. Searching does not claim a tab.
+- After a full `browser_snapshot({tab})`, pass `changesOnly: true` on later snapshots. Line edits use the previous snapshot’s original line numbers. Apply them from the bottom up. A different URL, title or scope starts a fresh baseline. Omit the option to resynchronise at any time.
+- On a stale ref, the server returns fresh interactive controls alongside the error. Verify the target before continuing. After a disconnect, the server retries supported reads once. A lost action reply can mean the action already succeeded. Check the result before deciding whether to act again.
+
+## Monitor a deployment or dashboard
+
+On a Chrome tab you own, call `browser_monitor({action: "start", tab, selector: "#job", text: "Complete"})`. Continue other work, then call `browser_monitor({action: "wait", tab})` once. You can also check `status` or `cancel`. Clients supporting MCP logging receive a completion notice with the tab and state.
+
+The monitor checks the loaded page every two seconds without reloading or focusing it. Use `urlIncludes` for navigation, or `gone: true` to wait for a match to disappear. The default timeout is five minutes. Set `timeoutMs` up to one hour. Each tab has one watch. Keep the MCP process running. Closing the tab, handing control back, or ending the session stops monitoring. A static page must update itself for a new result to appear.
+
+## Record a workflow as a skill
+
+1. In a regular Chrome tab you control, open the Agent Tabs popup and select **Record this tab**. The toolbar badge shows **REC**.
+2. Demonstrate the workflow on that site. Clicks on links and buttons and changes to form controls become steps. The recorder skips passwords, file fields and payment or one-time-code fields it recognises. It never records typed values or full URLs. It records only the top frame and stops on a site change, after 15 minutes or at 100 steps.
+3. Select **Stop & review**. Check every label for private or misleading page text. Give the draft a specific name and description, add the starting path and replace any ambiguous steps. **Save SKILL.md** downloads the reviewed Markdown. Put it in a matching skill folder for your agent and choose **Discard** to clear the session draft.
+
+Recording is started only in the popup. The draft stays in Chrome session storage until discarded or the browser session ends. Saving a skill does not execute it or authorise future actions.
+
 ## Chrome DevTools
 
 The built-in `browser_devtools` tool starts Chrome DevTools MCP on demand with usage statistics and CrUX lookups disabled. Open or claim a tab first. Use `browser_devtools({name: "list_pages"})`, then pass the returned page ID in `args`. For example, `browser_devtools({name: "list_console_messages", args: {pageId: 1}})`. Call it without arguments for the available schemas.
@@ -149,12 +169,13 @@ Options after `devtools` are passed on to Chrome DevTools MCP. `--no-performance
 | Tool | Does |
 | --- | --- |
 | `browser_open` | New background tab in a Chrome `profile` and optional `windowId`, or `browser: "isolated"` for the clean browser |
-| `browser_tabs`, `browser_claim_tab` | List this agent’s tabs and optionally claim an unowned web tab |
+| `browser_tabs`, `browser_claim_tab` | Find tabs by title, URL or page text and optionally claim an unowned web tab |
 | `browser_snapshot` | Accessibility tree with refs such as `[ref=e6]` |
 | `browser_click`, `browser_type`, `browser_press`, `browser_select`, `browser_hover`, `browser_scroll` | Real input events. A click fails with `[covered]` instead of mis-clicking under a modal |
 | `browser_read`, `browser_screenshot`, `browser_eval`, `browser_wait` | Read text, capture (background tabs too), evaluate JS, wait |
 | `browser_upload`, `browser_dialog` | File inputs and `alert` / `confirm` / `prompt` |
 | `browser_navigate`, `browser_close_tab`, `browser_name_session`, `browser_done` | Navigation and cleanup |
+| `browser_monitor` | Start, wait for, check or cancel a background page condition |
 | `browser_hand_over` | Give you a tab for a step only you can do (log in, 2FA, CAPTCHA) |
 | `browser_devtools` | Console, network, Lighthouse and performance traces for this session |
 | `browser_cdp_url` | A CDP endpoint scoped to the thread's tabs, for Playwright or agent-browser |
@@ -209,10 +230,13 @@ Nothing asks you before an agent acts in a signed-in tab. Connect only the profi
 ```sh
 pnpm dev             # rebuild on change
 pnpm typecheck
-pnpm test            # unit tests
+pnpm test:fast       # quick local loop, skips daemon and T3 CLI integration files
+pnpm test            # full unit and integration suite
 pnpm dlx @puppeteer/browsers install chrome@stable --path .cache/browsers
 pnpm test:e2e        # real Chrome for Testing + extension + daemon + MCP (HEADED=1 to watch)
 ```
+
+Run `pnpm run package:release` on macOS or Linux with npm and zip installed. See [release preparation](docs/release.md) for package checks and the store ID requirement.
 
 ## License
 

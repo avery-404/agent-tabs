@@ -10,7 +10,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { IsolatedBrowser } from "./backends/isolated.js";
-import { BridgeClient, isDaemonRunning } from "./client.js";
+import { Monitors } from "./monitors.js";
+import { snapshotChanges } from "./changes.js";
+import { BridgeClient, BridgeError, isDaemonRunning } from "./client.js";
 import type { SessionInfo, TabInfo } from "./protocol.js";
 import { MAX_INLINE_UPLOAD_BYTES } from "./remote.js";
 import { readThread } from "./t3thread.js";
@@ -26,10 +28,11 @@ Two browsers:
 Chrome profiles: the user may have several connected (for example "work" and "personal"), each with its own tabs and sign-ins. browser_status lists them, and every tab says which profile it is in. With more than one connected, browser_open needs profile: use the one the user named, and if they did not name one, ask them. Never pick a profile yourself.
 
 Core loop:
-1. browser_open (or browser_tabs + browser_claim_tab to work in a tab the user already has open).
+1. If a tab might already be open, use browser_tabs with scope="all" and query before opening another. Pass content=true only for a page-text search. Claim a relevant tab or use browser_open.
 2. browser_snapshot -> read the page as an accessibility tree. Interactive elements carry refs like [ref=e5].
 3. Act with the ref: browser_click / browser_type / browser_select / browser_press.
-4. Snapshot again before the next action. Refs go stale when the page changes; never guess a ref.
+4. Snapshot again after changes. Use changesOnly=true for a compact update. If an action fails, inspect the new page and verify the outcome before taking any further action.
+For a long wait on an owned Chrome tab, start browser_monitor and use its wait action once. Cancel it when no longer needed.
 Use browser_read for long text, and browser_screenshot only when layout or visuals matter.
 The tab group is named automatically (after the thread in T3 Code, otherwise after the project folder). Use browser_name_session only if the user wants a different name (or there is no thread title).
 When the host supplies distinct caller IDs, each subagent owns its own tabs and should call browser_done when finished. If agents share a browser_status session.id, close only your own tabs with browser_close_tab and let the parent call browser_done.
@@ -70,6 +73,9 @@ export function sessionFromEnv(): SessionInfo {
 
 /** How often to re-read the thread (title changes, settled/archived) while it uses the user's browser. */
 const THREAD_POLL_MS = Number(process.env.AGENT_TABS_THREAD_POLL_MS) || 60_000;
+// Only replay observational calls. A disconnect during input, navigation or
+// evaluation may mean the action succeeded but its response never arrived.
+const RETRYABLE = new Set(["status", "tabs.list", "page.snapshot", "page.read", "page.condition"]);
 const NO_TABS = new Set(["daemon.status", "status", "session.name", "tabs.list"]);
 
 // These are host-supplied MCP request fields, never arguments chosen by the model.
@@ -88,6 +94,8 @@ function createAgent(session: SessionInfo, firstTitle: Promise<unknown>) {
   // Stay known to the daemon across its restarts, or it hands this thread's tabs back (see stayConnected).
   bridge.stayConnected();
   const isolated = new IsolatedBrowser(session.id);
+  const snapshots = new Map<string, { scope: string; text: string }>();
+  const monitors = new Monitors();
   let diagnostics: ReturnType<typeof connectDevtools> | undefined;
   const getDiagnostics = async () => {
     diagnostics ??= connectDevtools(bridge).catch(err => { diagnostics = undefined; throw err; });
@@ -108,16 +116,44 @@ function createAgent(session: SessionInfo, firstTitle: Promise<unknown>) {
   const callUser = async <T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> => {
     await firstTitle;
     if (!NO_TABS.has(method) && method !== "session.release") holdsUserTabs = true;
-    const result = await bridge.call<T>(method, params);
-    if (method === "session.release") holdsUserTabs = false;
-    return result;
+    try {
+      const result = await bridge.call<T>(method, params);
+      if (method === "session.release") holdsUserTabs = false;
+      return result;
+    } catch (error) {
+      if (!(error instanceof BridgeError)) throw error;
+      const tabId = params?.tabId;
+      if (error.code === "stale_ref" && typeof tabId === "number") {
+        snapshots.delete(String(tabId));
+        const fresh = await bridge.call<{ url: string; snapshot: string }>("page.snapshot", { tabId, interactive: true, maxChars: 4000 });
+        throw new BridgeError(`${error.message} No action was replayed. Check the target before proceeding.\n${fresh.url}\n${fresh.snapshot}`, "stale_ref");
+      }
+      if (!["no_extension", "no_daemon", "unknown_profile", "unknown_tab"].includes(error.code ?? "")) throw error;
+      if (!RETRYABLE.has(method)) {
+        throw new BridgeError(`${error.message} No automatic replay. Verify the outcome before retrying.`, error.code);
+      }
+      if (error.code === "unknown_profile" && typeof tabId !== "number") throw error;
+      if (typeof tabId === "number") {
+        // A daemon restart loses the tab-to-profile index. Rebuild it from
+        // this owner's tabs before replaying a read. A profile reconnect takes
+        // up to five seconds even if other profiles are still connected.
+        const deadline = Date.now() + 5500;
+        while (true) {
+          const status = await bridge.call<{ tabs: TabInfo[] }>("status");
+          if (status.tabs.some(t => t.tabId === tabId) || Date.now() >= deadline || error.code === "unknown_tab") break;
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
+      }
+      return bridge.call<T>(method, params);
+    }
   };
   const close = async () => {
+    monitors.clear();
     await closeDiagnostics();
     await isolated.close();
     bridge.close();
   };
-  return { session, bridge, isolated, callUser, getDiagnostics, closeDiagnostics, close, get holdsUserTabs() { return holdsUserTabs; } };
+  return { session, bridge, isolated, monitors, snapshots, callUser, getDiagnostics, closeDiagnostics, close, get holdsUserTabs() { return holdsUserTabs; } };
 }
 
 type Agent = ReturnType<typeof createAgent>;
@@ -154,6 +190,7 @@ export async function runMcp(): Promise<void> {
     return agent;
   };
   const finish = async (agent: Agent, params: Record<string, unknown>) => {
+    agent.monitors.clear();
     await agent.closeDiagnostics();
     await agent.isolated.close();
     const result = await agent.callUser("session.release", params);
@@ -178,12 +215,12 @@ export async function runMcp(): Promise<void> {
     }, THREAD_POLL_MS).unref();
   }
 
-  const server = new McpServer({ name: "agent-tabs", version: VERSION }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "agent-tabs", version: VERSION }, { instructions: INSTRUCTIONS, capabilities: { logging: {} } });
 
-  const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (args: z.infer<z.ZodObject<S>>, agent: Agent) => Promise<ToolResult>) => {
-    server.registerTool(name, { description, inputSchema: shape }, (async (args: z.infer<z.ZodObject<S>>, extra: { _meta?: Record<string, unknown> }) => {
+  const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (args: z.infer<z.ZodObject<S>>, agent: Agent, signal: AbortSignal) => Promise<ToolResult>) => {
+    server.registerTool(name, { description, inputSchema: shape }, (async (args: z.infer<z.ZodObject<S>>, extra: { _meta?: Record<string, unknown>; signal: AbortSignal }) => {
       try {
-        return await run(args, agentFor(extra._meta));
+        return await run(args, agentFor(extra._meta), extra.signal);
       } catch (e) {
         return fail(e);
       }
@@ -218,12 +255,16 @@ export async function runMcp(): Promise<void> {
     "List tabs. scope='mine' (default): tabs this thread controls in both browsers. scope='all': your tabs and unclaimed web tabs in Chrome. Other agents' tabs stay hidden.",
     {
       scope: z.enum(["mine", "all"]).optional(),
+      query: z.string().trim().min(1).max(256).optional().describe("Case-insensitive title or URL search. Use scope=all to discover existing tabs."),
+      content: z.boolean().optional().describe("Also search visible text in loaded Chrome tabs. Requires query. No page text is returned."),
       profile: z.string().optional().describe("Only list this Chrome profile. Omit for all connected profiles."),
     },
-    async ({ scope, profile }, { callUser, isolated }) => {
-      const user = (await callUser<TabInfo[]>("tabs.list", { profile, scope: scope === "all" ? "all" : "session" })).map(userTab);
+    async ({ scope, profile, query, content }, { callUser, isolated }) => {
+      if (content && !query) throw new Error("Content search needs a query.");
+      const user = (await callUser<TabInfo[]>("tabs.list", { profile, query, content, scope: scope === "all" ? "all" : "session" })).map(userTab);
       const iso = profile || scope === "all" ? [] : (await isolated.tabs()).map((t) => ({ tab: `iso:${t.id}`, browser: "isolated", url: t.url, title: t.title, active: t.active, mine: true }));
-      return json([...user, ...iso]);
+      const term = query?.toLowerCase();
+      return json([...user, ...iso.filter(t => !term || t.url.toLowerCase().includes(term) || t.title.toLowerCase().includes(term))]);
     },
   );
 
@@ -255,16 +296,21 @@ export async function runMcp(): Promise<void> {
       interactive: z.boolean().optional().describe("Only list interactive elements (shorter)."),
       selector: z.string().optional().describe("CSS selector to scope the snapshot."),
       maxDepth: z.number().int().optional(),
+      changesOnly: z.boolean().optional().describe("Return line edits from the last snapshot of this tab, or the full snapshot if new, rescoped or shorter."),
     },
-    async ({ tab, interactive, selector, maxDepth }, { callUser, isolated }) => {
+    async ({ tab, interactive, selector, maxDepth, changesOnly }, { callUser, isolated, snapshots }) => {
       const t = parseTab(tab);
-      if (t.kind === "isolated") {
-        const r = await isolated.snapshot(t.tab, { interactive, selector, maxDepth });
-        return json(`Tab ${tab} (isolated) ${r.origin ?? ""}\n\n${r.snapshot}`);
-      }
-      const r = await callUser<any>("page.snapshot", { tabId: t.tabId, interactive, selector, maxDepth });
-      const dialog = r.dialog ? `\n\n⚠ ${r.dialog.type} dialog open: ${JSON.stringify(r.dialog.message)} (use browser_dialog)` : "";
-      return json(`Tab ${tab}: ${r.title} — ${r.url}\n\n${r.snapshot}${dialog}`);
+      const options = { interactive, selector, maxDepth };
+      const key = t.kind === "user" ? String(t.tabId) : `iso:${t.tab}`;
+      const result = t.kind === "isolated" ? await isolated.snapshot(t.tab, options)
+        : await callUser<{ title: string; url: string; snapshot: string }>("page.snapshot", { tabId: t.tabId, ...options });
+      const header = "url" in result ? `Tab ${tab}: ${result.title} — ${result.url}` : `Tab ${tab} (isolated) ${result.origin ?? ""}`;
+      const scope = JSON.stringify([header, !!interactive, selector, maxDepth]);
+      const previous = snapshots.get(key);
+      const text = result.snapshot;
+      snapshots.set(key, { scope, text });
+      const body = changesOnly && previous?.scope === scope ? snapshotChanges(previous.text, text) : text;
+      return json(`${header}\n\n${body}`);
     },
   );
 
@@ -371,6 +417,26 @@ export async function runMcp(): Promise<void> {
   );
 
   tool(
+    "browser_monitor",
+    "Watch an owned Chrome tab for text, a visible CSS selector or a URL substring. Start returns immediately. Use wait once to receive the final state, or check status later. Keep the MCP session open.",
+    {
+      tab: z.number().int(),
+      action: z.enum(["start", "wait", "status", "cancel"]),
+      text: z.string().min(1).optional(),
+      selector: z.string().min(1).optional(),
+      urlIncludes: z.string().min(1).optional(),
+      gone: z.boolean().optional(),
+      timeoutMs: z.number().int().min(1).max(3600000).optional().describe("Default 5 minutes, maximum 1 hour."),
+    },
+    async ({ tab, action, timeoutMs, ...condition }, { monitors, callUser }, signal) => {
+      if (action === "start" && !condition.text && !condition.selector && !condition.urlIncludes) throw new Error("Choose a condition to watch.");
+      const check = () => callUser<boolean>("page.condition", { tabId: tab, ...condition });
+      const notify = (state: string) => { void server.sendLoggingMessage({ level: "info", data: { tab, state } }).catch(() => {}); };
+      return json(await monitors.run(tab, action, timeoutMs ?? 300000, check, notify, signal));
+    },
+  );
+
+  tool(
     "browser_wait",
     "Wait for text or a CSS selector to appear (or disappear with gone=true), for the URL to contain a string, for page load, or for a fixed ms.",
     {
@@ -431,8 +497,10 @@ export async function runMcp(): Promise<void> {
     },
   );
 
-  tool("browser_close_tab", "Close one of this thread's tabs.", { tab: tabArg }, async ({ tab }, { callUser, isolated }) => {
+  tool("browser_close_tab", "Close one of this thread's tabs.", { tab: tabArg }, async ({ tab }, { callUser, isolated, monitors, snapshots }) => {
     const t = parseTab(tab);
+    if (t.kind === "user") monitors.cancel(t.tabId);
+    snapshots.delete(t.kind === "user" ? String(t.tabId) : `iso:${t.tab}`);
     if (t.kind === "isolated") {
       await isolated.closeTab(t.tab);
       return json({ closed: tab });

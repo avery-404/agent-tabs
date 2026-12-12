@@ -1,6 +1,6 @@
 {
   "name": "agent-tabs",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Let your coding agents (Claude Code, Codex, Cursor, T3 Code) use your real, signed-in Chrome in their own background tabs.",
   "license": "MIT",
   "keywords": ["mcp", "chrome-extension", "browser-automation", "chrome-devtools", "coding-agents"],
@@ -12,7 +12,9 @@
   "files": [
     "dist/cli.js",
     "extension/dist",
-    "skills"
+    "skills",
+    "docs/release.md",
+    "docs/privacy.md"
   ],
   "packageManager": "pnpm@12.16.1",
   "engines": {
@@ -26,6 +28,8 @@
     "dev": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p extension/tsconfig.json",
     "test": "vitest run",
+    "test:fast": "vitest run --exclude test/unit/daemon.test.ts --exclude test/unit/t3thread.test.ts",
+    "package:release": "node scripts/build.mjs && node scripts/package.mjs",
     "test:e2e": "node scripts/build.mjs && node test/e2e.mjs"
   },
   "dependencies": {
