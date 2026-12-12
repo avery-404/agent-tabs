@@ -207,6 +207,7 @@ export const CONTROL_HTML = `<!doctype html>
 <body class="live">
 <div id="view"><canvas id="screen" role="img" aria-label="The agent's tab in your Chrome" hidden></canvas></div>
 <div id="frame" hidden></div>
+<button id="stop-all" type="button" hidden>Stop all</button>
 <select id="pick" aria-label="Which tab to show" hidden></select>
 <div id="msg" hidden></div>
 <input id="kbd" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-label="Type into the page">
@@ -224,6 +225,7 @@ body.live{position:fixed;inset:0;overflow:hidden;background:#000}
 #screen{margin:auto;display:block;max-width:100%;max-height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 #view.fill #screen{max-width:none;max-height:none;height:100%;width:auto;touch-action:pan-x}
 #frame{position:fixed;inset:0;border:3px solid var(--accent);pointer-events:none}
+#stop-all{position:fixed;top:max(8px,env(safe-area-inset-top));left:8px;background:#a32030;color:white;border:0;border-radius:16px;padding:7px 12px;cursor:pointer}
 #pick{position:fixed;top:max(8px,env(safe-area-inset-top));right:8px;max-width:70%;font:inherit;font-size:13px;padding:4px 8px;border-radius:999px;border:1px solid #2a2633;background:rgba(20,18,25,.85);color:#ece9f3}
 #msg{position:fixed;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);max-width:90%;background:rgba(20,18,25,.92);color:#ece9f3;padding:6px 12px;border-radius:999px;font-size:13px;text-align:center}
 #kbd{position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;font-size:16px;border:0;padding:0}`;
@@ -234,6 +236,25 @@ export const CONTROL_JS = `(() => {
   const post = (path, body) => fetch(path, { method: "POST", headers: { "content-type": "application/json", "x-agent-tabs": "1" }, body: JSON.stringify(body) }).then((r) => r.json());
   const UNREACHABLE = { error: "Could not reach Agent Tabs on your computer." };
   const view = $("#view"), img = $("#screen"), msg = $("#msg"), pick = $("#pick"), frameEl = $("#frame"), kbd = $("#kbd");
+
+  const stopAll = $("#stop-all");
+  let running = [];
+  stopAll.onclick = async () => {
+    const targets = running;
+    stopAll.disabled = true;
+    try {
+      const result = await post("/control/stop", {});
+      const missed = targets.filter((t) => !result.stopped?.includes(t.id));
+      if (missed.length || result.error) {
+        alert("Could not stop " + missed.map((t) => "“" + t.title + "”").join(", ") + ". " + (result.error || ""));
+      }
+    } catch {
+      alert(UNREACHABLE.error);
+    } finally {
+      stopAll.disabled = false;
+      refresh();
+    }
+  };
 
   let cur = null; // { session, tabId }
   let frame = null; // the last frame: { cssWidth, cssHeight, ... }
@@ -253,6 +274,8 @@ export const CONTROL_JS = `(() => {
     try { state = await (await fetch("/control/state")).json(); } catch { say("Could not reach Agent Tabs on your computer."); return; }
     if (state.error) { location.reload(); return; }
     const threads = state.threads.filter((t) => t.tabs.length);
+    running = threads;
+    stopAll.hidden = !threads.length;
     const options = threads.flatMap((t) => t.tabs.map((tab) => ({ value: t.id + "|" + tab.tabId, label: tab.title || tab.url })));
     if (!options.some((o) => o.value === keyOf(cur))) {
       cur = options.length ? parse(options[0].value) : null;

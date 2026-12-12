@@ -192,9 +192,9 @@ export class CdpRelay {
       }
       case "Target.setAutoAttach": {
         this.autoAttach = !!p.autoAttach;
-        this.reply(req, {});
+        // Puppeteer enumerates existing pages as soon as setAutoAttach resolves.
         if (this.autoAttach) for (const t of await this.refreshTabs()) await this.attachTab(t.tabId).catch((e) => this.log("auto-attach failed", String(e)));
-        return;
+        return this.reply(req, {});
       }
       case "Target.createTarget": {
         const tab = await this.ext<TabInfo>("tabs.open", { url: p.url || "about:blank", active: p.background === false });

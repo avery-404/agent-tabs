@@ -17,7 +17,10 @@ const GRACE_MS = 300;
 const PAST_GRACE_MS = GRACE_MS * 2 + 100;
 process.env.AGENT_TABS_RELEASE_AFTER_MS = String(GRACE_MS);
 // A second loopback address stands in for a Tailscale IP; the public one must be refused.
-process.env.AGENT_TABS_LISTEN = "127.0.0.2,8.8.8.8";
+// macOS does not assign 127.0.0.2 to lo0 by default. Use its IPv6 loopback instead.
+const secondAddress = process.platform === "darwin" ? "::1" : "127.0.0.2";
+const secondHost = secondAddress === "::1" ? "[::1]" : secondAddress;
+process.env.AGENT_TABS_LISTEN = `${secondAddress},8.8.8.8`;
 
 const { Daemon } = await import("../../src/daemon");
 const { recordingCli } = await import("./fake-cli");
@@ -264,8 +267,8 @@ describe("threads that go away", () => {
 
 describe("remote agents", () => {
   it("also listens on the configured private address, and never on a public one", async () => {
-    expect(daemon.listen).toEqual(["127.0.0.2"]);
-    const health = await (await fetch(`http://127.0.0.2:${PORT}/health`)).json();
+    expect(daemon.listen).toEqual([secondAddress]);
+    const health = await (await fetch(`http://${secondHost}:${PORT}/health`)).json();
     expect(health.name).toBe("agent-tabs");
   });
 
@@ -378,7 +381,7 @@ describe("control page", () => {
   it("answers only to the addresses it listens on (no DNS rebinding)", async () => {
     const cookie = await signIn();
     expect((await http("/control/state", { headers: { cookie, host: "evil.example:47723" } })).status).toBe(421);
-    expect((await http("/control/state", { headers: { cookie, host: `127.0.0.2:${PORT}` } })).status).toBe(200);
+    expect((await http("/control/state", { headers: { cookie, host: `${secondHost}:${PORT}` } })).status).toBe(200);
   });
 
   it("shows each thread's tabs and actions, without URL queries", async () => {
@@ -613,12 +616,12 @@ describe("hand back", () => {
 describe("remote client", () => {
   it("talks to a daemon by URL and token, without starting one of its own", async () => {
     const { BridgeClient } = await import("../../src/client");
-    const client = new BridgeClient({ id: "far", title: "far" }, { base: `http://127.0.0.2:${PORT}`, token: daemon.token, remote: true });
+    const client = new BridgeClient({ id: "far", title: "far" }, { base: `http://${secondHost}:${PORT}`, token: daemon.token, remote: true });
     expect(client.remote).toBe(true);
     const status = await client.call<{ version: string; cdpUrl: string }>("daemon.status");
     expect(status.version).toBeTruthy();
     // The CDP URL the daemon makes points at 127.0.0.1; the remote agent needs its own route.
-    expect(client.reachable(status.cdpUrl)).toMatch(new RegExp(`^ws://127\\.0\\.0\\.2:${PORT}/cdp/far\\?token=`));
+    expect(client.reachable(status.cdpUrl)).toBe(`ws://${secondHost}:${PORT}/cdp/far?token=${daemon.token}`);
     client.close();
   });
 
@@ -716,8 +719,8 @@ describe("hostile or broken peers", () => {
 
 describe("CDP endpoints for remote agents", () => {
   it("describes the relay with the address the client used", async () => {
-    const info = await (await fetch(`http://127.0.0.2:${PORT}/cdp/far/json/version?token=${daemon.token}`)).json();
-    expect(info.webSocketDebuggerUrl).toMatch(new RegExp(`^ws://127\\.0\\.0\\.2:${PORT}/cdp/far\\?token=`));
+    const info = await (await fetch(`http://${secondHost}:${PORT}/cdp/far/json/version?token=${daemon.token}`)).json();
+    expect(info.webSocketDebuggerUrl).toBe(`ws://${secondHost}:${PORT}/cdp/far?token=${daemon.token}`);
   });
 
   it("rewrites daemon URLs for a daemon behind a proxy on the default port", async () => {
@@ -728,7 +731,7 @@ describe("CDP endpoints for remote agents", () => {
 
   it("refuses a remote URL without a token instead of sending its own", async () => {
     const { BridgeClient } = await import("../../src/client");
-    const client = new BridgeClient({ id: "far", title: "far" }, { base: `http://127.0.0.2:${PORT}`, token: "", remote: true });
+    const client = new BridgeClient({ id: "far", title: "far" }, { base: `http://${secondHost}:${PORT}`, token: "", remote: true });
     await expect(client.call("daemon.status")).rejects.toMatchObject({ code: "no_token" });
   });
 });
@@ -820,6 +823,11 @@ describe("Chrome profiles", () => {
     await waitFor(work, (m) => m.type === "request" && m.method === "page.read");
     await closeAndWait(work);
     expect((await pendingWork).error).toMatchObject({ code: "no_extension" });
+    expect((await ask(client, 9, "page.read", { tabId: 41 })).error.code).toBe("unknown_profile");
+    const reused = answerNext(personal, "tabs.list", [{ tabId: 41, title: "Different tab" }]);
+    await ask(client, 10, "tabs.list", { scope: "all" });
+    await reused;
+    expect((await ask(client, 11, "page.read", { tabId: 41 })).error.code).toBe("ambiguous_tab");
     const readPersonal = answerNext(personal, "page.read", { text: "inbox" });
     expect((await ask(client, 8, "page.read", { tabId: 7 })).result).toEqual({ text: "inbox" });
     await readPersonal;

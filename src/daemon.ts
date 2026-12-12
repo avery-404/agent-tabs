@@ -35,7 +35,7 @@ import { VERSION } from "./version.js";
 
 const EXTENSION_WAIT_MS = 20_000;
 /** Calls about a thread rather than one tab: they go to every connected Chrome profile. */
-const ALL_PROFILES = new Set(["tabs.list", "session.name", "session.release", "session.stop", "session.handback", "extension.reload"]);
+const ALL_PROFILES = new Set(["status", "tabs.list", "session.name", "session.release", "session.stop", "session.handback", "extension.reload"]);
 const REQUEST_TIMEOUT_MS = 120_000;
 const IDLE_EXIT_MS = 30 * 60_000;
 /** Calls slower than this are written to the log (all calls are counted in the stats). */
@@ -98,6 +98,7 @@ export function isAuthorizedClient(req: IncomingMessage, token: string): boolean
 interface Pending {
   resolve: (msg: ResponseMessage) => void;
   timer: NodeJS.Timeout;
+  method: string;
   /** The profile the request went to. */
   profile: string;
 }
@@ -109,11 +110,18 @@ interface Profile {
   userAgent?: string;
 }
 
+interface ProfileStatus {
+  tabs: TabInfo[];
+  windows?: Array<{ windowId: number; profile?: string; focused: boolean; state: string }>;
+  session?: { handback?: unknown };
+}
+
 export class Daemon {
   /** Connected Chrome profiles by label. Each has its own tabs, windows and sign-ins. */
   private profiles = new Map<string, Profile>();
-  /** Which profile a tab is in, learned from what the profiles report. Chrome's tab ids are unique across the profiles of one browser. */
-  private tabProfile = new Map<number, string>();
+  // Chrome IDs are unique within a browser process. Separate processes can reuse one.
+  // Reserve seen IDs across disconnects so stale handles cannot silently change profile.
+  private tabProfile = new Map<number, string | null>();
   /** Labels turned away because they are not allowed yet (`doctor` says how to allow them). */
   private refusedProfiles = new Set<string>();
   private extensionWaiters: Array<() => void> = [];
@@ -446,6 +454,7 @@ export class Daemon {
       if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" }));
       } else if (msg.type === "hello") {
+        if (label !== undefined) return;
         const hello = msg;
         const name = String(hello.profile ?? "").trim() || DEFAULT_PROFILE;
         const current = this.profiles.get(name);
@@ -462,19 +471,25 @@ export class Daemon {
             }
           });
         }
-      } else if (label === undefined) {
+      } else if (label === undefined || this.profiles.get(label)?.ws !== ws) {
         return;
       } else if (msg.type === "response") {
         const p = this.pending.get(msg.id);
-        if (p) {
+        if (p?.profile === label) {
           clearTimeout(p.timer);
           this.pending.delete(msg.id);
-          this.noteTabs(label, msg.result);
+          if (p.method === "status" && msg.result) {
+            const status = msg.result as ProfileStatus;
+            this.noteTabs(label, status.tabs);
+            for (const win of status.windows ?? []) win.profile = label;
+          } else if (p.method.startsWith("tabs.") || p.method.startsWith("page.")) {
+            this.noteTabs(label, msg.result);
+          }
           p.resolve(msg);
         }
       } else if (msg.type === "event") {
         const tabId = (msg.data as { tabId?: unknown } | undefined)?.tabId;
-        if (typeof tabId === "number") this.tabProfile.set(tabId, label);
+        if (typeof tabId === "number") this.rememberTab(tabId, label);
         this.onExtensionEvent(msg);
       } else if (msg.type === "request") {
         void this.onExtensionRequest(msg).then((res) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(res)));
@@ -484,7 +499,6 @@ export class Daemon {
       if (label === undefined || this.profiles.get(label)?.ws !== ws) return;
       this.profiles.delete(label);
       log("extension disconnected", { profile: label });
-      for (const [tabId, owner] of this.tabProfile) if (owner === label) this.tabProfile.delete(tabId);
       for (const [id, p] of this.pending) {
         if (p.profile !== label) continue;
         clearTimeout(p.timer);
@@ -524,28 +538,40 @@ export class Daemon {
     return first ? { version: first.version, userAgent: first.userAgent } : {};
   }
 
+  private rememberTab(tabId: number, label: string): void {
+    const owner = this.tabProfile.get(tabId);
+    this.tabProfile.set(tabId, owner === undefined || owner === label ? label : null);
+  }
+
   /** Remember which profile the tabs in an answer are in, and say so on each of them. */
   private noteTabs(label: string, result: unknown): void {
     for (const tab of Array.isArray(result) ? result : [result]) {
       if (tab && typeof tab === "object" && typeof (tab as TabInfo).tabId === "number") {
-        this.tabProfile.set((tab as TabInfo).tabId, label);
+        this.rememberTab((tab as TabInfo).tabId, label);
         (tab as TabInfo).profile = label;
       }
     }
   }
 
   /** The profile a call goes to, or why that cannot be decided. */
-  private profileFor(method: string, params?: Record<string, unknown>): { label: string } | { error: RpcError } {
+  private profileFor(params?: Record<string, unknown>): { label: string } | { error: RpcError } {
     const connected = [...this.profiles.keys()];
+    const tabId = typeof params?.tabId === "number" ? params.tabId : undefined;
+    const owner = tabId === undefined ? undefined : this.tabProfile.get(tabId);
+    if (owner === null) {
+      return { error: { code: "ambiguous_tab", message: `Tab ${tabId} was reported by multiple Chrome profiles. Open a new tab in the intended profile.` } };
+    }
+    if (owner !== undefined) {
+      if (!this.profiles.has(owner) || (params?.profile !== undefined && params.profile !== owner)) {
+        return { error: { code: "unknown_profile", message: `Tab ${tabId} belongs to Chrome profile "${owner}". Check browser_status before continuing.` } };
+      }
+      return { label: owner };
+    }
     if (typeof params?.profile === "string") {
       if (this.profiles.has(params.profile)) return { label: params.profile };
       return { error: { code: "unknown_profile", message: `Chrome profile "${params.profile}" is not connected. Connected: ${connected.join(", ")}.` } };
     }
-    const tabId = typeof params?.tabId === "number" ? params.tabId : undefined;
-    const owner = tabId === undefined ? undefined : this.tabProfile.get(tabId);
-    if (owner !== undefined && this.profiles.has(owner)) return { label: owner };
-    // "status" describes the browser itself (its user agent), which the profiles share.
-    if (connected.length === 1 || method === "status") return { label: connected[0] };
+    if (connected.length === 1) return { label: connected[0] };
     if (tabId !== undefined) {
       return { error: { code: "unknown_tab", message: `It is not known here which Chrome profile tab ${tabId} is in. List the tabs again (browser_tabs) and use an id from there.` } };
     }
@@ -742,15 +768,29 @@ export class Daemon {
         },
       };
     }
+    if (method === "session.release" && Array.isArray(params?.keepTabIds) && params.keepTabIds.some(id => this.tabProfile.get(id) === null)) {
+      return { type: "response", id: 0, error: { code: "ambiguous_tab", message: "Two profiles reported the same tab ID. Use closeTabs=false to keep both." } };
+    }
     if (ALL_PROFILES.has(method) && typeof params?.profile !== "string") {
-      // An answer from any profile is an answer: a thread usually has tabs in only one of them.
       const answers = await Promise.all([...this.profiles.keys()].map((label) => this.send(label, session, method, params)));
       const answered = answers.filter((a) => !a.error);
-      if (answered.length === 0) return answers[0];
+      const failed = answers.find(a => a.error);
+      if (failed && (method !== "session.handback" || !answered.length)) return failed;
+      if (method === "status" && answered.length > 1) {
+        const states = answered.map(a => a.result as ProfileStatus);
+        const current = states.find(s => s.session?.handback) ?? states.find(s => s.tabs?.length) ?? states[0];
+        return { type: "response", id: 0, result: {
+          ...current, tabs: states.flatMap(s => s.tabs ?? []), windows: states.flatMap(s => s.windows ?? []),
+        } };
+      }
+      if (method === "session.release" && answered.length > 1) {
+        const kept = answered.reduce((n, a) => n + ((a.result as { kept?: number }).kept ?? 0), 0);
+        return { type: "response", id: 0, result: { released: true, kept } };
+      }
       if (method === "tabs.list") return { type: "response", id: 0, result: answered.flatMap((a) => a.result as TabInfo[]) };
       return answered[0];
     }
-    const to = this.profileFor(method, params);
+    const to = this.profileFor(params);
     if ("error" in to) return { type: "response", id: 0, error: to.error };
     return this.send(to.label, session, method, params);
   }
@@ -766,7 +806,7 @@ export class Daemon {
         // itself stopped answering (or an old extension build is still loaded).
         resolve({ type: "response", id, error: { message: `Timed out waiting for Chrome (${method})`, code: "timeout" } });
       }, REQUEST_TIMEOUT_MS);
-      this.pending.set(id, { resolve, timer, profile: label });
+      this.pending.set(id, { resolve, timer, profile: label, method });
       this.profiles.get(label)!.ws.send(JSON.stringify(msg));
     });
   }

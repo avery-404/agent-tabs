@@ -29,7 +29,9 @@ async function render() {
   const status = $("#status");
   status.textContent = state.connected ? "Connected" : state.refused ? "Name not allowed yet" : "Waiting for an agent";
   $("#profile-refused").hidden = !state.refused;
-  $("#profile-allow").textContent = `agent-tabs profile allow ${state.settings.profile}`;
+  $("#profile-refused").textContent = state.settings.profile
+    ? "Allow this exact name with the profile allow command on this computer."
+    : "Enter an allowed profile name above, then press Enter.";
   const profile = $<HTMLInputElement>("#profile");
   if (document.activeElement !== profile) profile.value = state.settings.profile;
   status.className = `status ${state.connected ? "on" : "off"}`;
@@ -79,6 +81,9 @@ $<HTMLInputElement>("#group-first").addEventListener("change", (e) =>
   action({ action: "settings", patch: { groupMode: (e.target as HTMLInputElement).checked ? "always" : "multi" } }),
 );
 
+$<HTMLInputElement>("#profile").addEventListener("keydown", e => {
+  if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+});
 $<HTMLInputElement>("#profile").addEventListener("change", (e) => action({ action: "settings", patch: { profile: (e.target as HTMLInputElement).value.trim() } }));
 
 render();

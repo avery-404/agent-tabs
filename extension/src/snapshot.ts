@@ -11,7 +11,13 @@ export interface AXProperty {
   value: AXValue;
 }
 
+interface FrameContext {
+  sessionId: string;
+  ownerId: number;
+}
+
 export interface AXNode {
+  frame?: FrameContext;
   nodeId: string;
   ignored?: boolean;
   role?: AXValue;
@@ -35,6 +41,7 @@ export interface SnapshotOptions {
 }
 
 export interface RefTarget {
+  frame?: FrameContext;
   backendNodeId: number;
   role: string;
   name: string;
@@ -42,15 +49,19 @@ export interface RefTarget {
 
 /** Allocates refs. Reusing the allocator keeps a node's ref stable across snapshots. */
 export class RefAllocator {
-  private byNode = new Map<number, string>();
+  private byNode = new Map<string, string>();
   private next = 1;
   readonly targets = new Map<string, RefTarget>();
 
+  private key(target: RefTarget): string {
+    return `${target.frame?.sessionId ?? ""}:${target.backendNodeId}`;
+  }
+
   refFor(target: RefTarget): string {
-    let ref = this.byNode.get(target.backendNodeId);
+    let ref = this.byNode.get(this.key(target));
     if (!ref) {
       ref = `e${this.next++}`;
-      this.byNode.set(target.backendNodeId, ref);
+      this.byNode.set(this.key(target), ref);
     }
     this.targets.set(ref, target);
     return ref;
@@ -61,7 +72,7 @@ export class RefAllocator {
     for (const [ref, t] of this.targets) {
       if (!refs.has(ref)) {
         this.targets.delete(ref);
-        this.byNode.delete(t.backendNodeId);
+        this.byNode.delete(this.key(t));
       }
     }
   }
@@ -231,7 +242,7 @@ export function formatAXTree(
           let line = `${opts.interactive ? "" : "  ".repeat(depth)}- ${role}`;
           if (name) line += ` ${quote(name)}`;
           if (interactive) {
-            const ref = refs.refFor({ backendNodeId: node.backendDOMNodeId!, role, name });
+            const ref = refs.refFor({ backendNodeId: node.backendDOMNodeId!, role, name, frame: node.frame });
             used.add(ref);
             line += ` [ref=${ref}]`;
           }
@@ -249,7 +260,7 @@ export function formatAXTree(
 
       let below: string[] = [];
       if (opts.maxDepth === undefined || childDepth - baseDepth <= opts.maxDepth) {
-        if (role === "Iframe" && node.backendDOMNodeId !== undefined) {
+        if (role === "Iframe" && !node.frame && node.backendDOMNodeId !== undefined) {
           const frameNodes = frames.get(node.backendDOMNodeId);
           if (frameNodes) below = walkTree(frameNodes, childDepth);
         } else {

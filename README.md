@@ -1,71 +1,39 @@
 # Agent Tabs
 
-Agent Tabs is an MCP server, a local daemon and a Chrome extension that let AI coding agents (Claude Code, Codex, Cursor and other MCP clients) do browser automation in your real, signed-in Chrome, in their own background tabs, while you keep using it.
+Give Claude Code, Codex, Cursor or T3 Code a background tab in the Chrome profile you already use. Keep typing in your own tab while agents work in separate tab groups.
 
-It is not on npm or the Chrome Web Store. You build it from this repository and load the extension unpacked.
+<img src="docs/agent-tabs.gif" align="right" width="276" alt="Two agents checking a signup form and an upload page in separate Chrome tab groups">
 
-## What you get
+- **Choose the account.** Name your Chrome profiles and tell the agent which one to use. It can also target a specific window.
+- **Run several agents.** Each session gets a numbered group. Press **Esc** in an agent tab to take over.
+- **Inspect performance.** Run Lighthouse, capture a trace or inspect console messages through the same MCP server.
+- **Use a clean browser** for public sites and tests with `browser: "isolated"`.
 
-- **Your signed-in browser.** Agents work in the Chrome you already use. There is no second browser to log in to.
-- **Background tabs.** Each agent thread gets its own numbered, coloured tab group. Its tabs open behind yours, and input goes through Chrome's debugger, not your mouse and keyboard.
-- **No permission prompts.** Opening pages, listing your web tabs, taking one over and uploads just happen. Press **Esc** on an agent's tab to take over.
-- **Several agents at once.** Each thread acts only on the tabs in its own group.
-- **Several Chrome profiles.** Name each one ("work", "personal") and tell the agent which to use.
-- **A clean browser too.** `browser: "isolated"` opens a separate Chrome with no cookies.
-- **Chrome DevTools tools.** Optional: performance traces, Lighthouse, network and console inspection.
-- **Web pages only.** http and https, localhost included. Browser pages, extension pages, local files and the Chrome Web Store are refused.
-
-```
-agent (Claude Code, Codex, Cursor, ...)
-   │ MCP (stdio): browser_open, browser_snapshot, browser_click, ...
-   ▼
-agent-tabs mcp
-   │ ws /client (token)
-   ▼
-agent-tabs daemon  127.0.0.1:47723
-   │ ws /extension (pinned extension ID), one connection per Chrome profile
-   ▼
-Agent Tabs extension ── chrome.debugger ──▶ your tabs
-```
+The extension can list and control signed-in web tabs without a per-action prompt. Only load it in profiles you want agents to use. [Read the security model](#security-model).
 
 ## Install
 
-Needs Node 20 or newer, [pnpm](https://pnpm.io/installation) and Chrome 120 or newer.
-
-**1. Build.**
+You need Node.js 22.12+ (24 recommended), [pnpm](https://pnpm.io/installation) and Chrome. Use Chrome 125+ for cross-origin frames. Install from source until the npm package and Chrome Web Store listing are available.
 
 ```sh
 git clone https://github.com/earcherc/agent-tabs
 cd agent-tabs
-pnpm install
-pnpm build
+pnpm run setup --t3
 ```
 
-Run the commands below from this folder. The CLI's own messages call it `agent-tabs`; from a clone that is `node dist/cli.js`.
+**Pick your client.** `--t3` builds the project and prints the command and arguments to add in T3 Code’s MCP settings. For automatic registration use `--claude`, `--codex` or `--cursor` instead. With no flags, setup registers every supported client it detects. Keep this folder in place.
 
-**2. Load the Chrome extension.** This is done by hand, once per Chrome profile.
+<br clear="right">
 
-1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Click **Load unpacked** and pick `extension/dist` (`node dist/cli.js extension-path` prints the full path).
-3. Check that the ID is `pmpopmhcfjedcelgbmllmfjomgjkemnl`. Pin **Agent Tabs** to the toolbar; its popup shows the connection and each agent thread.
+**Load the extension** once per profile. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and choose the `extension/dist` folder printed by setup. Pin **Agent Tabs**. Its ID is `pmpopmhcfjedcelgbmllmfjomgjkemnl`.
 
-**3. Check.** With Chrome open:
+**Using multiple profiles?** Give each a unique name in the extension popup and press Enter. Allow exactly those names on this computer, for example `node dist/cli.js profile allow Work Personal Projects`.
 
-```sh
-node dist/cli.js doctor
-```
+**Check the connection** with `node dist/cli.js doctor`. Verify the names it reports, then start a new agent session. Try “Open example.com in my Personal profile in the background and tell me the page title.”
 
-It should report the daemon running and the Chrome extension connected. The extension reconnects within a few seconds, so run it again if it was only just loaded.
+### Manual client setup
 
-**4. Register it with your agent.**
-
-```sh
-node dist/cli.js install
-```
-
-This registers the MCP server with each of Claude Code, Codex and Cursor that it finds, and prints one line per agent: registered, skipped or failed. Running it again replaces the earlier registration. Then start a new agent session and ask it to do something in your browser.
-
-The sections below say what `install` does for each agent and how to do it by hand. Replace `/path/to/agent-tabs` with the absolute path of your clone (`pwd` prints it).
+The following commands assume you have built the project. Replace `/path/to/agent-tabs` with the absolute path of your clone.
 
 ### Claude Code
 
@@ -102,7 +70,7 @@ mkdir -p ~/.codex/skills/agent-tabs && cp skills/agent-tabs/SKILL.md ~/.codex/sk
 
 ### T3 Code
 
-T3 Code launches Claude Code, Codex and Cursor, so `node dist/cli.js install` covers it. You can instead add the server in T3 Code's MCP server settings, with command `node` and arguments `/path/to/agent-tabs/dist/cli.js mcp`. Either way, start a new thread afterwards.
+Run `node dist/cli.js install --t3` to print your settings. Add the `agent-tabs` stdio server in T3 Code with the printed Node executable and two separate arguments, `/path/to/agent-tabs/dist/cli.js` and `mcp`. Start a new thread. You only need this one server for browser control and diagnostics.
 
 ### Other MCP clients
 
@@ -121,41 +89,25 @@ opencode mcp add agent-tabs -- node /path/to/agent-tabs/dist/cli.js mcp
 - **Devin CLI and Devin Desktop:** put the Cursor JSON above in `~/.config/devin/mcp_config.json`.
 - **VS Code with GitHub Copilot:** put it in `~/.copilot/mcp-config.json`, and add `"type": "stdio"` and `"tools": ["*"]` to the `agent-tabs` entry.
 
-## If you are an AI agent installing this
+## Installing with an agent
 
-There is no npm package and no Chrome Web Store listing. Run these in order and stop at the first failure:
+Ask your agent to follow [AGENTS.md](AGENTS.md) for your chosen client. You still need to load the unpacked extension in Chrome yourself.
 
-```sh
-node --version                    # must be 20 or newer
-git clone https://github.com/earcherc/agent-tabs
-cd agent-tabs
-pnpm install
-pnpm build
-node dist/cli.js install          # one line per agent: registered, skipped (not found) or failed
-node dist/cli.js extension-path   # the folder the user has to load
-```
+## Profiles, windows and parallel agents
 
-Then hand one step to the user. Only a person can do it:
+`browser_status` lists connected names and normal windows. A tab’s `active` flag indicates selection within its window. The window’s `focused` flag tells you whether it is in front.
 
-> In Chrome, open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the folder that `extension-path` printed. The extension's ID should be `pmpopmhcfjedcelgbmllmfjomgjkemnl`.
+- With several profiles connected, `browser_open` rejects a missing profile. Ask the user which one to use. Never guess from the focused window.
+- Call `browser_tabs({profile: "Work", scope: "all"})` to list only that profile’s web tabs. Use `browser_open({profile: "Work", windowId: 42, url: "https://example.com"})` with an actual window ID from status. An invalid window fails without opening a fallback tab.
+- Separate sessions can run in parallel. Agents sharing one session should each use their own tab, close only that tab and leave `browser_done` to the parent.
 
-When they say it is loaded, run `node dist/cli.js doctor`. Exit code 0 means it works. On exit code 1, wait a few seconds and run it once more before going back to the user.
+The first label to connect is allowed automatically if the allow-list is empty. An unnamed profile uses `default`. You can pre-allow named profiles before loading the extension. Labels are user-supplied. Check the account on the site before a consequential action.
 
-Last, tell the user to start a new agent session or thread. A session that was already running may not have the `browser_*` tools.
+## Chrome DevTools
 
-## Several Chrome profiles
+The built-in `browser_devtools` tool starts Chrome DevTools MCP on demand with usage statistics and CrUX lookups disabled. Open or claim a tab first. Use `browser_devtools({name: "list_pages"})`, then pass the returned page ID in `args`. For example, `browser_devtools({name: "list_console_messages", args: {pageId: 1}})`. Call it without arguments for the available schemas.
 
-Each Chrome profile runs its own copy of the extension.
-
-1. Load the extension in each profile you want agents to use.
-2. In each profile's popup, type a name for it, for example `work` or `personal`.
-3. Allow each name once: `node dist/cli.js profile allow work`. The popup and `doctor` show names that are waiting.
-
-Only the first name ever to connect is allowed without step 3. An extension with no name connects as `default`, so after a normal install every name you type needs `profile allow`. The step exists because a new name is otherwise unauthenticated: without it, any local process that can reach the daemon could join as one more "profile".
-
-With more than one profile connected, `browser_open` needs a `profile`. When the agent was not told which one, the call fails and tells it to ask you; agents are instructed never to pick one themselves. Every tab the agent sees says which profile it is in, and later calls on a tab go to that tab's profile.
-
-## Chrome DevTools tools
+### Optional standalone server
 
 `node dist/cli.js devtools` runs the bundled [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) on the thread's tabs, without Chrome's remote-debugging prompt. `install` does not register it. Add it as a second MCP server, the same way as the first, with `devtools` in place of `mcp`. For Claude Code:
 
@@ -173,7 +125,7 @@ Options after `devtools` are passed on to Chrome DevTools MCP. `--no-performance
 
 | Tool | Does |
 | --- | --- |
-| `browser_open` | New tab in the thread's tab group (`profile` picks the Chrome profile), or `browser: "isolated"` for the clean browser |
+| `browser_open` | New background tab in a Chrome `profile` and optional `windowId`, or `browser: "isolated"` for the clean browser |
 | `browser_tabs`, `browser_claim_tab` | List this thread's tabs, or all your web tabs, and take one over |
 | `browser_snapshot` | Accessibility tree with refs such as `[ref=e6]` |
 | `browser_click`, `browser_type`, `browser_press`, `browser_select`, `browser_hover`, `browser_scroll` | Real input events. A click fails with `[covered]` instead of mis-clicking under a modal |
@@ -181,6 +133,7 @@ Options after `devtools` are passed on to Chrome DevTools MCP. `--no-performance
 | `browser_upload`, `browser_dialog` | File inputs and `alert` / `confirm` / `prompt` |
 | `browser_navigate`, `browser_close_tab`, `browser_name_session`, `browser_done` | Navigation and cleanup |
 | `browser_hand_over` | Give you a tab for a step only you can do (log in, 2FA, CAPTCHA) |
+| `browser_devtools` | Console, network, Lighthouse and performance traces for this session |
 | `browser_cdp_url` | A CDP endpoint scoped to the thread's tabs, for Playwright or agent-browser |
 | `browser_control_link` | A one-time link to watch or stop the agent's tab from another device |
 | `browser_status` | Is the extension connected, which profiles, which tabs are mine |
@@ -194,7 +147,7 @@ The isolated browser is driven by [agent-browser](https://github.com/vercel-labs
 | `node dist/cli.js install [--claude] [--codex] [--cursor]` | Register the MCP server and skill (default: every agent found) |
 | `node dist/cli.js uninstall` | Remove the registrations and skills. Remove the extension in `chrome://extensions` yourself |
 | `node dist/cli.js doctor` | Check the daemon, the extension and the connected profiles |
-| `node dist/cli.js profile allow <name>` | Let one more Chrome profile connect |
+| `node dist/cli.js profile allow <name> [name...]` | Allow named Chrome profiles |
 | `node dist/cli.js devtools` | Run Chrome DevTools MCP on the thread's tabs |
 | `node dist/cli.js stop` | Stop the daemon. The next browser call starts it again |
 | `pnpm reload` | Build, then make the connected Chrome load the new extension |
@@ -214,8 +167,8 @@ Nothing asks you before an agent acts in a signed-in tab. Connect only the profi
 ## Limits
 
 - Chrome shows a "started debugging this browser" bar while an agent is attached. Cancel on it stops every agent thread.
-- Cross-process iframes do not show up in `browser_snapshot`. Use `browser_cdp_url` for those pages.
-- Chrome profiles have been tested against the daemon with stand-in extensions, not yet with two real profiles in one Chrome.
+- Snapshots support direct cross-origin frames on Chrome 125+. Nested cross-process frames and transformed frames have limited support.
+- The browser suite exercises two isolated Chrome for Testing data directories, including separate cookies for the same site. It does not use anyone’s signed-in accounts.
 
 ## Less common
 

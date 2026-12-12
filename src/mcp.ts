@@ -14,6 +14,7 @@ import { BridgeClient, isDaemonRunning } from "./client.js";
 import type { SessionInfo, TabInfo } from "./protocol.js";
 import { MAX_INLINE_UPLOAD_BYTES } from "./remote.js";
 import { readThread } from "./t3thread.js";
+import { connectDevtools } from "./devtools.js";
 import { VERSION } from "./version.js";
 
 export const INSTRUCTIONS = `Agent Tabs lets you use a web browser for the user.
@@ -76,6 +77,12 @@ export async function runMcp(): Promise<void> {
   // Stay known to the daemon across its restarts, or it hands this thread's tabs back (see stayConnected).
   bridge.stayConnected();
   const isolated = new IsolatedBrowser(session.id);
+  let diagnostics: ReturnType<typeof connectDevtools> | undefined;
+  const closeDiagnostics = async () => {
+    const client = diagnostics;
+    diagnostics = undefined;
+    if (client) await client.then(c => c.close()).catch(() => {});
+  };
 
   // Name the tab group after the real T3 Code thread, not the project folder. The first call
   // waits for this at most a moment; after that the title is refreshed in the background.
@@ -115,6 +122,7 @@ export async function runMcp(): Promise<void> {
       const info = await refreshThread().catch(() => undefined);
       if (!info?.ended || !holdsUserTabs) return;
       try {
+        await closeDiagnostics();
         await bridge.call("session.release", { closeTabs: false, keepGroup: true });
         holdsUserTabs = false;
       } catch {
@@ -135,7 +143,7 @@ export async function runMcp(): Promise<void> {
     }) as any);
   };
 
-  const userTab = (t: TabInfo) => ({ tab: t.tabId, browser: "user", profile: t.profile, url: t.url, title: t.title, active: t.active, mine: t.inSession });
+  const userTab = (t: TabInfo) => ({ tab: t.tabId, browser: "user", profile: t.profile, windowId: t.windowId, url: t.url, title: t.title, active: t.active, mine: t.inSession });
 
   tool(
     "browser_open",
@@ -144,25 +152,30 @@ export async function runMcp(): Promise<void> {
       url: z.string().describe("URL to open; a bare domain gets https://"),
       browser: z.enum(["user", "isolated"]).optional().describe("Default 'user'."),
       profile: z.string().optional().describe("Which of the user's Chrome profiles to open it in (a label from browser_status). Needed when several are connected."),
+      windowId: z.number().int().positive().optional().describe("Open in this normal Chrome window, from browser_tabs or browser_status. Defaults to the group window or last used window."),
       focus: z.boolean().optional().describe("Bring the tab to the front (user browser). Default false: work in the background."),
       headed: z.boolean().optional().describe("Show the isolated browser window instead of running headless."),
     },
-    async ({ url, browser, profile, focus, headed }) => {
+    async ({ url, browser, profile, windowId, focus, headed }) => {
       if (browser === "isolated") {
+        if (profile || windowId !== undefined) throw new Error("Chrome profiles and windows apply only to the user browser.");
         const r = await isolated.open(url, headed);
         return json({ tab: `iso:${r.tab}`, browser: "isolated", url: r.url, title: r.title });
       }
-      return json(userTab(await callUser<TabInfo>("tabs.open", { url, active: !!focus, profile })));
+      return json(userTab(await callUser<TabInfo>("tabs.open", { url, active: !!focus, profile, windowId })));
     },
   );
 
   tool(
     "browser_tabs",
     "List tabs. scope='mine' (default): tabs this thread controls in both browsers. scope='all': every web tab the user has open in Chrome, to find one to claim.",
-    { scope: z.enum(["mine", "all"]).optional() },
-    async ({ scope }) => {
-      const user = (await callUser<TabInfo[]>("tabs.list", { scope: scope === "all" ? "all" : "session" })).map(userTab);
-      const iso = scope === "all" ? [] : (await isolated.tabs()).map((t) => ({ tab: `iso:${t.id}`, browser: "isolated", url: t.url, title: t.title, active: t.active, mine: true }));
+    {
+      scope: z.enum(["mine", "all"]).optional(),
+      profile: z.string().optional().describe("Only list this Chrome profile. Omit for all connected profiles."),
+    },
+    async ({ scope, profile }) => {
+      const user = (await callUser<TabInfo[]>("tabs.list", { profile, scope: scope === "all" ? "all" : "session" })).map(userTab);
+      const iso = profile || scope === "all" ? [] : (await isolated.tabs()).map((t) => ({ tab: `iso:${t.id}`, browser: "isolated", url: t.url, title: t.title, active: t.active, mine: true }));
       return json([...user, ...iso]);
     },
   );
@@ -392,8 +405,34 @@ export async function runMcp(): Promise<void> {
     "Finish browser work: hand control back to the user. Tabs listed in keepTabs stay open (ungrouped) for the user; other tabs this thread opened are closed unless closeTabs=false. Also closes the isolated browser.",
     { keepTabs: z.array(z.number()).optional(), closeTabs: z.boolean().optional() },
     async ({ keepTabs, closeTabs }) => {
+      await closeDiagnostics();
       await isolated.close();
       return json(await callUser("session.release", { keepTabIds: keepTabs ?? [], closeTabs }));
+    },
+  );
+
+  const inspections = [
+    "list_pages", "list_network_requests", "get_network_request",
+    "list_console_messages", "get_console_message", "performance_start_trace",
+    "performance_stop_trace", "performance_analyze_insight", "lighthouse_audit",
+  ] as const;
+  tool(
+    "browser_devtools",
+    "Inspect this session's Chrome tabs. Open a tab first. Omit name to get diagnostic tool schemas. Use list_pages and pass its pageId in args for page-specific inspections.",
+    { name: z.enum(inspections).optional(), args: z.record(z.string(), z.unknown()).optional() },
+    async ({ name, args }) => {
+      const tabs = await callUser<TabInfo[]>("tabs.list", { scope: "session" });
+      if (!tabs.length) throw new Error("Open or claim a Chrome tab in this session first.");
+      diagnostics ??= connectDevtools(bridge).catch(err => { diagnostics = undefined; throw err; });
+      const pending = diagnostics;
+      const client = await pending;
+      client.onclose = () => { if (diagnostics === pending) diagnostics = undefined; };
+      if (!name) {
+        const { tools } = await client.listTools();
+        return json(tools.filter(t => inspections.some(n => n === t.name)));
+      }
+      const result = await client.callTool({ name, arguments: args ?? {} }, undefined, { timeout: 120_000 });
+      return result as ToolResult;
     },
   );
 
@@ -432,7 +471,8 @@ export async function runMcp(): Promise<void> {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  const shutdown = () => {
+  const shutdown = async () => {
+    await closeDiagnostics();
     bridge.close();
     process.exit(0);
   };

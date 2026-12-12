@@ -29,7 +29,7 @@ import {
 import { handbackMessage, NOTE_MAX } from "./handback";
 import { threadGroupTitle } from "./identity";
 import { createQueue } from "./serial";
-import { formatAXTree, RefAllocator, type AXNode } from "./snapshot";
+import { formatAXTree, RefAllocator, type AXNode, type RefTarget } from "./snapshot";
 import { isWebUrl, normalizeUrl, notWebPageMessage } from "./urls";
 
 type Params = Record<string, any>;
@@ -39,6 +39,21 @@ type Params = Record<string, any>;
 // need a fresh snapshot, which the error message says.
 
 const refAllocators = new Map<number, RefAllocator>();
+// Chrome gives each out-of-process iframe its own debugger session and node IDs.
+const childFrames = new Map<number, Map<string, string>>();
+onCdpEvent((tab, method, params: any, child) => {
+  if (child) return;
+  if (method === "Target.attachedToTarget" && params.targetInfo.type === "iframe") {
+    if (!childFrames.has(tab)) childFrames.set(tab, new Map());
+    childFrames.get(tab)!.set(params.targetInfo.targetId, params.sessionId);
+  } else if (method === "Target.detachedFromTarget") {
+    for (const [id, session] of childFrames.get(tab) ?? []) {
+      if (session === params.sessionId) childFrames.get(tab)?.delete(id);
+    }
+  }
+});
+onBeforeDetach(async tab => { childFrames.delete(tab); });
+
 const dialogs = new Map<number, { type: string; message: string; defaultPrompt?: string; url?: string }>();
 
 export function refsFor(tabId: number): RefAllocator {
@@ -85,6 +100,7 @@ async function unlessDialog<T>(tabId: number, work: Promise<T>): Promise<T | und
 }
 
 export function forgetTab(tabId: number): void {
+  childFrames.delete(tabId);
   refAllocators.delete(tabId);
   pointers.delete(tabId);
   dialogs.delete(tabId);
@@ -212,10 +228,15 @@ async function glideTo(tabId: number, x: number, y: number, activity: string | n
   await overlay(tabId, "moveTo", x, y, from, activity);
 }
 
+async function scrollToRef(tabId: number, target: RefTarget) {
+  if (target.frame) await send(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: target.frame.ownerId });
+  await send(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: target.backendNodeId }, target.frame?.sessionId);
+}
+
 /** The element's on-screen centre, without hit-testing (for typing and selecting). */
-async function centerOf(tabId: number, backendNodeId: number): Promise<{ x: number; y: number } | undefined> {
+async function centerOf(tabId: number, target: RefTarget): Promise<{ x: number; y: number } | undefined> {
   try {
-    const { quads } = await send<{ quads: number[][] }>(tabId, "DOM.getContentQuads", { backendNodeId });
+    const { quads } = await send<{ quads: number[][] }>(tabId, "DOM.getContentQuads", { backendNodeId: target.backendNodeId }, target.frame?.sessionId);
     const q = quads?.[0];
     if (!q) return undefined;
     return { x: (q[0] + q[2] + q[4] + q[6]) / 4, y: (q[1] + q[3] + q[5] + q[7]) / 4 };
@@ -328,54 +349,50 @@ function resolveRef(tabId: number, ref: string) {
   return target;
 }
 
-async function objectIdFor(tabId: number, backendNodeId: number): Promise<string> {
+async function callOn<T = any>(tabId: number, target: RefTarget, fn: string, args: unknown[] = []): Promise<T> {
+  let objectId: string;
   try {
-    const { object } = await send(tabId, "DOM.resolveNode", { backendNodeId });
-    return object.objectId;
+    const { object } = await send(tabId, "DOM.resolveNode", { backendNodeId: target.backendNodeId }, target.frame?.sessionId);
+    objectId = object.objectId;
   } catch {
     throw new ActionError("That element is gone from the page. Take a new browser_snapshot.", "stale_ref");
   }
-}
-
-async function callOn<T = any>(tabId: number, objectId: string, fn: string, args: unknown[] = []): Promise<T> {
   const res = await send(tabId, "Runtime.callFunctionOn", {
     objectId,
     functionDeclaration: fn,
     arguments: args.map((value) => ({ value })),
     returnByValue: true,
     awaitPromise: true,
-  });
+  }, target.frame?.sessionId);
   if (res.exceptionDetails) throw new ActionError(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text);
   return res.result?.value as T;
 }
 
 /** Scroll into view, find the element's centre, and verify nothing covers it. */
-async function clickablePoint(tabId: number, backendNodeId: number): Promise<{ x: number; y: number }> {
-  await send(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
-  let quads: number[][] = [];
-  try {
-    ({ quads } = await send(tabId, "DOM.getContentQuads", { backendNodeId }));
-  } catch {
-    // fallthrough
-  }
-  if (!quads?.length) throw new ActionError("That element is not visible (it has no on-screen box).", "not_visible");
-  const q = quads[0];
-  const x = (q[0] + q[2] + q[4] + q[6]) / 4;
-  const y = (q[1] + q[3] + q[5] + q[7]) / 4;
+interface PointerPoint {
+  x: number;
+  y: number;
+  frame?: { sessionId: string; x: number; y: number };
+}
 
-  const objectId = await objectIdFor(tabId, backendNodeId);
+async function clickablePoint(tabId: number, target: RefTarget): Promise<PointerPoint> {
+  await scrollToRef(tabId, target).catch(() => {});
+  const point = await centerOf(tabId, target);
+  if (!point) throw new ActionError("That element is not visible (it has no on-screen box).", "not_visible");
+  const { x, y } = point;
   const blocker = await callOn<string | null>(
     tabId,
-    objectId,
-    `function (x, y) {
-      if (this.ownerDocument !== document) return null; // inside an iframe: skip hit-testing
+    target,
+    `function (x, y, childSession) {
+      if (this.ownerDocument !== document || (window !== window.top && !childSession)) return null; // same-process iframe uses page coordinates
       let hit = document.elementFromPoint(x, y);
       while (hit && hit.shadowRoot) {
         const inner = hit.shadowRoot.elementFromPoint(x, y);
         if (!inner || inner === hit) break;
         hit = inner;
       }
-      if (!hit || hit.tagName === "AGENT-TABS-OVERLAY") return null;
+      if (!hit) return "the edge of the viewport";
+      if (hit.tagName === "AGENT-TABS-OVERLAY") return null;
       const self = this.nodeType === 1 ? this : this.parentElement;
       if (!self || self === hit || self.contains(hit) || hit.contains(self)) return null;
       if (self.getRootNode() instanceof ShadowRoot && self.getRootNode().host.contains(hit)) return null;
@@ -385,7 +402,7 @@ async function clickablePoint(tabId: number, backendNodeId: number): Promise<{ x
       const text = (hit.innerText || "").trim().replace(/\\s+/g, " ").slice(0, 80);
       return d + (text ? ' "' + text + '"' : "");
     }`,
-    [x, y],
+    [x, y, !!target.frame],
   );
   if (blocker) {
     throw new ActionError(
@@ -393,10 +410,27 @@ async function clickablePoint(tabId: number, backendNodeId: number): Promise<{ x
       "covered",
     );
   }
-  return { x, y };
+  if (!target.frame) return { x, y };
+  const { model } = await send(tabId, "DOM.getBoxModel", { backendNodeId: target.frame.ownerId });
+  const [left, top, right, topRight, , , bottomLeft, bottom] = model.content;
+  if (left !== bottomLeft || top !== topRight || right <= left || bottom <= top) {
+    throw new ActionError("Cannot click a transformed frame safely.", "not_visible");
+  }
+  const absolute = { x: left + x, y: top + y };
+  const clear = await callOn<boolean>(tabId, { ...target, frame: undefined, backendNodeId: target.frame.ownerId },
+    `function (x, y) { return document.elementFromPoint(x, y) === this; }`, [absolute.x, absolute.y]);
+  if (!clear) throw new ActionError("The frame is covered. Take a new snapshot.", "covered");
+  return { ...absolute, frame: { sessionId: target.frame.sessionId, x, y } };
 }
 
-async function mouseClick(tabId: number, x: number, y: number, button = "left", clickCount = 1, activity: string | null = null): Promise<void> {
+// Draw the overlay in page coordinates, but dispatch the input in its owning frame.
+function dispatchMouse(tabId: number, point: PointerPoint, event: Record<string, unknown>) {
+  const { x, y } = point.frame ?? point;
+  return send(tabId, "Input.dispatchMouseEvent", { ...event, x, y }, point.frame?.sessionId);
+}
+
+async function mouseClick(tabId: number, point: PointerPoint, button = "left", clickCount = 1, activity: string | null = null): Promise<void> {
+  const { x, y } = point;
   // Show the move first, then the click, then send the real input: the user sees what the
   // agent is about to do instead of a jump.
   await glideTo(tabId, x, y, activity);
@@ -405,11 +439,11 @@ async function mouseClick(tabId: number, x: number, y: number, button = "left", 
   // In a tab the user can see, move the mouse there first like a person would (hover styles,
   // pointerenter). In a hidden tab Chrome holds mouse moves for 1-5s (they wait for a frame
   // that never comes), while presses and releases go straight through and carry the position.
-  if (await pageVisible(tabId)) await send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  if (await pageVisible(tabId)) await dispatchMouse(tabId, point, { type: "mouseMoved" });
   for (let i = 1; i <= clickCount; i++) {
-    await unlessDialog(tabId, send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: i }));
+    await unlessDialog(tabId, dispatchMouse(tabId, point, { type: "mousePressed", button, clickCount: i }));
     if (dialogs.has(tabId)) return;
-    await unlessDialog(tabId, send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: i }));
+    await unlessDialog(tabId, dispatchMouse(tabId, point, { type: "mouseReleased", button, clickCount: i }));
     if (dialogs.has(tabId)) return;
   }
 }
@@ -993,11 +1027,13 @@ async function captureByActivating(tabId: number, params: Record<string, unknown
 
 export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown>> = {
   async status(s) {
+    const windows = await chrome.windows.getAll({ windowTypes: ["normal"] });
     const tabs = await Promise.all(s.tabIds.map((id) => chrome.tabs.get(id).catch(() => undefined)));
     const group = s.groupId === undefined ? undefined : await chrome.tabGroups.get(s.groupId).catch(() => undefined);
     return {
       session: { id: s.id, title: s.title, link: s.link, num: s.num, color: s.color, groupId: group?.id, handback: s.handback ?? null, ...(group ? { group: { title: group.title, color: group.color, windowId: group.windowId } } : {}) },
       tabs: tabs.filter(Boolean).map((t) => tabInfo(t!, s)),
+      windows: windows.filter(w => !w.incognito).map(w => ({ windowId: w.id, focused: w.focused, state: w.state })),
       userAgent: navigator.userAgent,
     };
   },
@@ -1028,7 +1064,7 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     const url = normalizeUrl(String(p.url ?? "about:blank"));
     assertWebUrl(url);
     const active = !!p.active;
-    const { windowId, index } = await placeForNewTab(s);
+    const { windowId, index } = await placeForNewTab(s, p.windowId);
     const tab = await chrome.tabs.create({ url, active, windowId, ...(index !== undefined ? { index } : {}) });
     const tabId = tab.id!;
     await addTab(s, tabId, { opened: true });
@@ -1053,7 +1089,7 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
       throw new ActionError(`Tab ${tabId} does not exist.`, "tab_closed");
     });
     const owner = await sessionForTab(tabId);
-    if (owner && owner.id !== s.id) throw new ActionError("Another T3 thread is already using that tab.", "ownership_conflict");
+    if (owner && owner.id !== s.id) throw new ActionError("Another agent is already using that tab.", "ownership_conflict");
     const url = tab.url || tab.pendingUrl || "";
     if (!isWebUrl(url)) throw new ActionError(notWebPageMessage(url), "restricted");
     await addTab(s, tabId);
@@ -1094,17 +1130,26 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     await send(tabId, "Accessibility.enable").catch(() => {});
     const { nodes } = await send<{ nodes: AXNode[] }>(tabId, "Accessibility.getFullAXTree", {});
 
-    // Graft same-process iframes in at their <iframe> node.
+    // Chrome 125+ supports child debugger sessions for cross-process frames.
     const frames = new Map<number, AXNode[]>();
     for (const n of nodes) {
       if (n.role?.value !== "Iframe" || n.backendDOMNodeId === undefined) continue;
       try {
         const { node } = await send(tabId, "DOM.describeNode", { backendNodeId: n.backendDOMNodeId });
         if (!node.frameId) continue;
-        const sub = await send<{ nodes: AXNode[] }>(tabId, "Accessibility.getFullAXTree", { frameId: node.frameId });
+        if (!node.contentDocument && !childFrames.get(tabId)?.has(node.frameId) && !relayTabs.has(tabId)) {
+          await send(tabId, "Target.setAutoAttach", {
+            autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "iframe" }],
+          });
+        }
+        const sessionId = childFrames.get(tabId)?.get(node.frameId);
+        const sub = await send<{ nodes: AXNode[] }>(tabId, "Accessibility.getFullAXTree", { frameId: node.frameId }, sessionId);
+        if (sessionId) {
+          for (const item of sub.nodes) item.frame = { sessionId, ownerId: n.backendDOMNodeId };
+        }
         frames.set(n.backendDOMNodeId, sub.nodes);
       } catch {
-        // cross-process iframe: not reachable from this target in v1
+        // A frame may have navigated away or be unavailable to the debugger.
       }
     }
 
@@ -1144,25 +1189,22 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
   async "page.click"(s, p) {
     const tabId = Number(p.tabId);
     const tab = await prepare(s, tabId);
-    let x: number;
-    let y: number;
-    if (p.ref) {
-      ({ x, y } = await clickablePoint(tabId, resolveRef(tabId, p.ref).backendNodeId));
-    } else if (typeof p.x === "number" && typeof p.y === "number") {
-      ({ x, y } = p as { x: number; y: number });
-    } else throw new ActionError("Pass a ref from browser_snapshot (or x/y coordinates).");
-    await mouseClick(tabId, x, y, p.button ?? "left", p.doubleClick ? 2 : 1);
+    let point: PointerPoint;
+    if (p.ref) point = await clickablePoint(tabId, resolveRef(tabId, p.ref));
+    else if (typeof p.x === "number" && typeof p.y === "number") point = { x: p.x, y: p.y };
+    else throw new ActionError("Pass a ref from browser_snapshot (or x/y coordinates).");
+    await mouseClick(tabId, point, p.button ?? "left", p.doubleClick ? 2 : 1);
     return afterAction(tabId, tab.url);
   },
 
   async "page.hover"(s, p) {
     const tabId = Number(p.tabId);
     await prepare(s, tabId);
-    const { x, y } = await clickablePoint(tabId, resolveRef(tabId, p.ref).backendNodeId);
-    await glideTo(tabId, x, y);
+    const point = await clickablePoint(tabId, resolveRef(tabId, p.ref));
+    await glideTo(tabId, point.x, point.y);
     // Here the move is the action itself. In a hidden tab Chrome delivers it late (1-5s, see
     // mouseClick): wait for it, but not for ever.
-    const moved = send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    const moved = dispatchMouse(tabId, point, { type: "mouseMoved" });
     moved.catch(() => {});
     if (await pageVisible(tabId)) await moved;
     else await Promise.race([moved, sleep(1_500)]);
@@ -1174,22 +1216,20 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     const tab = await prepare(s, tabId);
     const text = String(p.text ?? "");
     if (p.ref) {
-      const { backendNodeId } = resolveRef(tabId, p.ref);
-      await send(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
-      const field = await centerOf(tabId, backendNodeId);
+      const target = resolveRef(tabId, p.ref);
+      await scrollToRef(tabId, target).catch(() => {});
+      const field = target.frame ? undefined : await centerOf(tabId, target);
       if (field) await glideTo(tabId, field.x, field.y, "Typing");
       try {
-        await send(tabId, "DOM.focus", { backendNodeId });
+        await send(tabId, "DOM.focus", { backendNodeId: target.backendNodeId }, target.frame?.sessionId);
       } catch {
         // Some widgets only take focus from a click.
-        const { x, y } = await clickablePoint(tabId, backendNodeId);
-        await mouseClick(tabId, x, y, "left", 1, "Typing");
+        await mouseClick(tabId, await clickablePoint(tabId, target), "left", 1, "Typing");
       }
       if (p.clear !== false) {
-        const objectId = await objectIdFor(tabId, backendNodeId);
         await callOn(
           tabId,
-          objectId,
+          target,
           `function () {
             const el = this;
             if (typeof el.select === "function" && "value" in el) { el.select(); return; }
@@ -1226,8 +1266,8 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     const tabId = Number(p.tabId);
     await prepare(s, tabId);
     if (p.ref && !p.direction) {
-      const { backendNodeId } = resolveRef(tabId, p.ref);
-      await send(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId });
+      const target = resolveRef(tabId, p.ref);
+      await scrollToRef(tabId, target);
     } else {
       const amount = Number(p.amount ?? 600);
       const dir = String(p.direction ?? "down");
@@ -1248,7 +1288,7 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
         target.scrollBy({ left: dx, top: dy, behavior: "instant" });
         return true;
       }`;
-      if (p.ref) await callOn(tabId, await objectIdFor(tabId, resolveRef(tabId, p.ref).backendNodeId), fn, [dx, dy]);
+      if (p.ref) await callOn(tabId, resolveRef(tabId, p.ref), fn, [dx, dy]);
       else await send(tabId, "Runtime.evaluate", { expression: `(${fn}).call(null, ${dx}, ${dy})`, returnByValue: true });
       await sleep(150);
     }
@@ -1263,18 +1303,17 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     const tabId = Number(p.tabId);
     await prepare(s, tabId);
     const values: string[] = Array.isArray(p.values) ? p.values.map(String) : [String(p.values ?? p.value)];
-    const { backendNodeId } = resolveRef(tabId, p.ref);
-    await send(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
-    const box = await centerOf(tabId, backendNodeId);
+    const target = resolveRef(tabId, p.ref);
+    await scrollToRef(tabId, target).catch(() => {});
+    const box = target.frame ? undefined : await centerOf(tabId, target);
     if (box) {
       await glideTo(tabId, box.x, box.y, "Selecting");
       await overlay(tabId, "click", box.x, box.y);
       await overlay(tabId, "activity", null);
     }
-    const objectId = await objectIdFor(tabId, backendNodeId);
     const selected = await callOn<string[] | string>(
       tabId,
-      objectId,
+      target,
       `function (wanted) {
         if (!(this instanceof HTMLSelectElement)) return "not-a-select";
         const opts = [...this.options];
@@ -1518,7 +1557,8 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     const tabId = Number(p.tabId);
     const tab = await prepare(s, tabId);
     const files: string[] = (Array.isArray(p.files) ? p.files : [p.files]).map(String);
-    await send(tabId, "DOM.setFileInputFiles", { files, backendNodeId: resolveRef(tabId, p.ref).backendNodeId });
+    const target = resolveRef(tabId, p.ref);
+    await send(tabId, "DOM.setFileInputFiles", { files, backendNodeId: target.backendNodeId }, target.frame?.sessionId);
     return { ...(await pageState(tabId)), uploaded: files };
   },
 

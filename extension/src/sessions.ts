@@ -178,14 +178,19 @@ async function liveGroup(s: Session): Promise<chrome.tabGroups.TabGroup | undefi
  * the group's window, so it appears inside the group instead of flashing at the end of the
  * strip. Without a group: the window the user last used.
  */
-export async function placeForNewTab(s: Session): Promise<{ windowId: number; index?: number }> {
+export async function placeForNewTab(s: Session, windowId?: number): Promise<{ windowId: number; index?: number }> {
   const group = await liveGroup(s);
-  if (group) {
+  if (group && (windowId === undefined || windowId === group.windowId)) {
     const inGroup = await chrome.tabs.query({ groupId: group.id });
     if (inGroup.length) return { windowId: group.windowId, index: Math.max(...inGroup.map((t) => t.index)) + 1 };
   }
   // No group yet: right next to the tab the user is on, like a link they opened themselves.
-  const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => undefined);
+  const win = windowId === undefined
+    ? await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => undefined)
+    : await chrome.windows.get(windowId).catch(() => undefined);
+  if (windowId !== undefined && (win?.type !== "normal" || win.incognito)) {
+    throw new Error(`Window ${windowId} is not available in this profile. Check browser_status for current windows.`);
+  }
   if (win?.id !== undefined && win.type === "normal") {
     const [active] = await chrome.tabs.query({ active: true, windowId: win.id });
     return { windowId: win.id, ...(active ? { index: active.index + 1 } : {}) };

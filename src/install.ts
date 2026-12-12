@@ -106,11 +106,12 @@ export function uninstall(): string[] {
 
 export function extensionSteps(): string {
   return [
-    "Load the Chrome extension (one time):",
+    "Load the Chrome extension once per profile:",
     "  1. Open chrome://extensions and turn on Developer mode (top right).",
     `  2. Click "Load unpacked" and pick: ${EXTENSION_DIR}`,
     `  3. Check that the ID is ${EXTENSION_ID}. Pin "Agent Tabs" to the toolbar to see its status.`,
-    "Then start a new agent session and ask it to do something in your browser.",
+    "  4. For several profiles, enter a unique name in each popup and allow those labels with the profile allow command.",
+    "Run doctor to check the connected names. Start a new agent session and ask for browser_status.",
   ].join("\n");
 }
 

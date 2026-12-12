@@ -20,13 +20,14 @@ The user browser refuses anything that is not a web page: `chrome://` and other 
 
 1. The tab group is named automatically (after the thread in T3 Code, otherwise after the project folder). Only call `browser_name_session({title})` if the user wants another name.
 2. `browser_open({url})`, or `browser_tabs({scope: "all"})` + `browser_claim_tab({tab})` to work in a tab the user already has open.
-   If the user has several Chrome profiles connected (`browser_status` lists them), pass `profile` to `browser_open`. Use the one the user named; if they did not name one, ask them. Never pick one yourself.
+   If the user has several Chrome profiles connected (`browser_status` lists them), pass `profile` to `browser_open`. Use the one the user named; if they did not name one, ask them. Never pick one yourself. Filter `browser_tabs` by that profile. For a requested window, take `windowId` from `browser_status` and pass it to `browser_open`. Leave focus off unless requested.
 3. `browser_snapshot({tab})` (add `interactive: true` for a shorter list). Lines look like `- button "Send" [ref=e6]`.
 4. Act with refs: `browser_click`, `browser_type` (`submit: true` presses Enter), `browser_select`, `browser_press`, `browser_scroll`, `browser_hover`, `browser_upload`.
 5. Snapshot again before the next action. Never reuse refs after the page changed; never guess one.
 6. `browser_read` for long text. `browser_screenshot` only when visuals matter or to show proof.
 7. A step only the user can do (log in, 2FA, a CAPTCHA, a choice that is theirs)? See **Handing a tab to the user** below.
-8. `browser_done({keepTabs: [...]})` when finished: keeps the tabs the user should look at and closes the rest. (If the thread is settled or archived first, its tabs are handed back to the user automatically, left open in a collapsed group.)
+8. For diagnostics, call `browser_devtools({name: "list_pages"})` and pass the returned `pageId` in `args`. Call `browser_devtools({})` for schemas.
+9. When sharing a session with other agents, close only your own tab with `browser_close_tab` and let the parent finish the session. Otherwise use `browser_done({keepTabs: [...]})` when finished: keeps the tabs the user should look at and closes the rest. (If the thread is settled or archived first, its tabs are handed back to the user automatically, left open in a collapsed group.)
 
 Errors carry a code in brackets:
 - `[covered]`: something (a cookie banner or modal) is on top. Dismiss it, re-snapshot, retry.

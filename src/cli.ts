@@ -5,7 +5,7 @@ import { runDevtools } from "./devtools.js";
 import { runMcp, sessionFromEnv } from "./mcp.js";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { DAEMON_FILE, EXTENSION_DIR, LOG_FILE, PORT, readOrCreateToken } from "./paths.js";
+import { CLI_PATH, DAEMON_FILE, EXTENSION_DIR, LOG_FILE, PORT, readOrCreateToken } from "./paths.js";
 import { allowProfile, allowedProfiles } from "./profiles.js";
 import { bridgeEndpoint, checkListenAddress, normalizeBase, readDaemonConfig, readRemoteLink, removeRemoteLink, wsBase, writeDaemonConfig, writeRemoteLink } from "./remote.js";
 import { formatSummary, type MethodSummary } from "./stats.js";
@@ -15,13 +15,14 @@ const HELP = `agent-tabs ${VERSION}: let your coding agents use your browser
 
 Usage:
   agent-tabs install [--claude] [--codex] [--cursor]   Register the MCP server + skill (default: all found)
+  agent-tabs install --t3                              Print T3 Code settings without modifying other clients
   agent-tabs uninstall                                 Remove registrations
   agent-tabs doctor                                    Check the daemon, the extension and its Chrome profiles
   agent-tabs cdp-url [--session <id>]                  Print a CDP URL for \`agent-browser connect\`
   agent-tabs extension-path                            Print the unpacked extension folder
   agent-tabs reload-extension                          Make Chrome load the freshly built extension
   agent-tabs control                                   Print the link to the control page (what agents do, Stop)
-  agent-tabs profile allow <label>                     Let one more Chrome profile connect (the name set in its extension popup)
+  agent-tabs profile allow <label> [label...]          Allow Chrome profiles by their exact popup names
   agent-tabs remote [--listen <ip> | --no-listen]      On the machine with Chrome: let agents on other machines use it
   agent-tabs remote-link <url> | --off                 On an agent machine: use the Chrome on another machine (asks for the token)
   agent-tabs stop                                      Stop the local daemon (the next browser call starts it again)
@@ -36,12 +37,21 @@ async function main(argv: string[]): Promise<void> {
     case "mcp":
       return runMcp();
     case "devtools":
-      return runDevtools(rest);
+      return runDevtools(rest, sessionFromEnv());
     case "daemon":
       return runDaemon();
     case "install": {
       const picked = (["claude", "codex", "cursor"] as const).filter((t) => rest.includes(`--${t}`));
-      for (const line of install(picked.length ? [...picked] : ["claude", "codex", "cursor"])) console.log(line);
+      if (rest.some(arg => !["--claude", "--codex", "--cursor", "--t3", "--open"].includes(arg))) {
+        throw new Error("Unknown install option. Use --claude, --codex, --cursor or --t3.");
+      }
+      if (rest.includes("--t3")) {
+        console.log(`T3 Code → MCP servers → Add server\nName: agent-tabs\nCommand: ${process.execPath}\nArguments: ${JSON.stringify([CLI_PATH, "mcp"])}`);
+      } else if (!picked.length) picked.push("claude", "codex", "cursor");
+      for (const line of install(picked)) {
+        console.log(line);
+        if (line.includes(": failed:")) process.exitCode = 1;
+      }
       console.log("\n" + extensionSteps());
       if (rest.includes("--open")) openExtensionsPage();
       return;
@@ -104,13 +114,15 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     case "profile": {
-      const [action, label] = rest;
-      if (action !== "allow" || !label) {
+      const [action, ...labels] = rest;
+      if (action !== "allow" || !labels.length) {
         console.log(`Allowed Chrome profiles: ${allowedProfiles().join(", ") || "(none yet: the first to connect is allowed)"}\n\nUsage: agent-tabs profile allow <label>`);
         return;
       }
-      allowProfile(label);
-      console.log(`Chrome profile "${label}" may connect. Its extension connects by itself within a few seconds.`);
+      for (const label of labels) {
+        allowProfile(label);
+        console.log(`Chrome profile "${label}" may connect. Its extension connects by itself within a few seconds.`);
+      }
       return;
     }
     case "remote":
@@ -139,7 +151,9 @@ async function main(argv: string[]): Promise<void> {
         console.log(extensionSteps());
         process.exitCode = 1;
       }
-      for (const label of s.refusedProfiles) console.log(`→ Chrome profile "${label}" is waiting to connect. To allow it: agent-tabs profile allow ${label}`);
+      for (const label of s.refusedProfiles) {
+        console.log(`→ Profile ${JSON.stringify(label)} is waiting. Check the popup name and allow it only if you recognize it.`);
+      }
       if (s.stats) console.log(`
 Calls into Chrome since the daemon started:
 ${formatSummary(s.stats)}`);

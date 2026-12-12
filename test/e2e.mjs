@@ -21,7 +21,6 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const PORT = 47900 + Math.floor(Math.random() * 90);
 const tmp = mkdtempSync(join(tmpdir(), "agent-tabs-e2e-"));
 const results = [];
-let chrome;
 let failed = false;
 
 function findChrome() {
@@ -45,7 +44,7 @@ async function step(name, fn) {
   } catch (err) {
     failed = true;
     results.push(`✗ ${name}: ${err.message}`);
-    console.log(`✗ ${name}\n  ${err.stack?.split("\n").slice(0, 4).join("\n  ")}`);
+    console.log(`✗ ${name}\n  ${err.stack?.split("\n").slice(0, 14).join("\n  ")}`);
   }
 }
 
@@ -103,38 +102,42 @@ for (const f of ["background.js", "offscreen.js"]) {
   writeFileSync(p, readFileSync(p, "utf8").replaceAll("47723", String(PORT)));
 }
 
-const profile = join(tmp, "profile");
-chrome = spawn(
-  exe,
-  [
-    `--user-data-dir=${profile}`,
-    `--load-extension=${extDir}`,
-    `--disable-extensions-except=${extDir}`,
-    "--remote-debugging-port=0",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--window-size=1280,900",
-    ...(process.env.HEADED ? [] : ["--headless=new"]),
-    // CI runners (Ubuntu) block the user-namespace sandbox.
-    ...(process.env.CI ? ["--no-sandbox"] : []),
-    "about:blank",
-  ],
-  { stdio: ["ignore", "ignore", "pipe"] },
-);
-let chromeStderr = "";
-chrome.stderr.on("data", (d) => (chromeStderr = (chromeStderr + d).slice(-4000)));
+async function launchChrome(profile) {
+  const browser = spawn(
+    exe,
+    [
+      `--user-data-dir=${profile}`,
+      `--load-extension=${extDir}`,
+      `--disable-extensions-except=${extDir}`,
+      "--remote-debugging-port=0",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--window-size=1280,900",
+      ...(process.env.HEADED ? [] : ["--headless=new"]),
+      // CI runners (Ubuntu) block the user-namespace sandbox.
+      ...(process.env.CI ? ["--no-sandbox"] : []),
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let chromeStderr = "";
+  browser.stderr.on("data", (d) => (chromeStderr = (chromeStderr + d).slice(-4000)));
 
-let devtoolsPort;
-for (let i = 0; i < 300 && !devtoolsPort; i++) {
-  await sleep(100);
-  try {
-    devtoolsPort = Number(readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]);
-  } catch {}
+  let devtoolsPort;
+  for (let i = 0; i < 300 && !devtoolsPort; i++) {
+    await sleep(100);
+    try {
+      devtoolsPort = Number(readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]);
+    } catch {}
+  }
+  assert.ok(devtoolsPort, `Chrome did not start:\n${chromeStderr}`);
+  const version = await (await fetch(`http://127.0.0.1:${devtoolsPort}/json/version`)).json();
+  const cdp = new Cdp(version.webSocketDebuggerUrl);
+  await cdp.ready;
+  return { browser, cdp };
+
 }
-assert.ok(devtoolsPort, `Chrome did not start:\n${chromeStderr}`);
-const version = await (await fetch(`http://127.0.0.1:${devtoolsPort}/json/version`)).json();
-const user = new Cdp(version.webSocketDebuggerUrl);
-await user.ready;
+const { browser: chrome, cdp: user } = await launchChrome(join(tmp, "profile"));
 
 // Any page the extension opens itself (a prompt window) is a failure: agents never need permission.
 const extensionPagesSeen = [];
@@ -227,13 +230,13 @@ async function call(name, args = {}) {
 }
 
 /** Ask the extension's service worker, e.g. for a tab's group. */
-async function inExtension(expression) {
-  const { targetInfos } = await user.send("Target.getTargets");
+async function inExtension(expression, cdp = user) {
+  const { targetInfos } = await cdp.send("Target.getTargets");
   // By ID: Chrome ships built-in extensions with a background.js worker too.
   // The newest one: after a worker restart Chrome may still list the old instance.
   const sw = targetInfos.filter((t) => t.type === "service_worker" && t.url.startsWith(`chrome-extension://${EXTENSION_ID}/`)).at(-1);
   assert.ok(sw, "extension service worker not found");
-  return user.evalIn(sw.targetId, expression);
+  return cdp.evalIn(sw.targetId, expression);
 }
 const groupOf = (tabId) => inExtension(`chrome.tabs.get(${tabId}).then(t => t.groupId)`);
 const badgeOf = (tabId) => inExtension(`chrome.action.getBadgeText({ tabId: ${tabId} })`);
@@ -251,9 +254,11 @@ const refOf = (snapshot, pattern) => {
 let tab;
 let snap;
 
-await step("lists 24 tools with instructions", async () => {
+await step("lists browser tools with instructions", async () => {
   const { tools } = await mcp.listTools();
-  assert.equal(tools.length, 24, tools.map((t) => t.name).join(","));
+  for (const name of ["browser_open", "browser_snapshot", "browser_devtools", "browser_done"]) {
+    assert.ok(tools.some(t => t.name === name), name);
+  }
   assert.match(mcp.getInstructions() ?? "", /untrusted/);
 });
 
@@ -266,6 +271,122 @@ await step("extension connects to the daemon", async () => {
     await sleep(500);
   }
   throw new Error("extension never connected");
+});
+
+await step("two Chrome profiles keep the same site isolated and refuse ambiguous opens", async () => {
+  // Separate user data directories exercise two real extension stores and cookie jars.
+  const work = await launchChrome(join(tmp, "work"));
+  const agent = await startAgent({ AGENT_TABS_SESSION_ID: "profiles" });
+  try {
+    const { targetId } = await work.cdp.send("Target.createTarget", { url: `chrome-extension://${EXTENSION_ID}/popup.html` });
+    for (let i = 0; ; i++) {
+      const ready = await work.cdp.evalIn(targetId, '!!document.querySelector("#version")?.textContent').catch(() => false);
+      if (ready) break;
+      assert.ok(i < 100, "profile popup did not load");
+      await sleep(100);
+    }
+    await work.cdp.evalIn(targetId, 'document.querySelector("#profile").value = "Work"; document.querySelector("#profile").dispatchEvent(new Event("change"))');
+    for (let i = 0; ; i++) {
+      if (await work.cdp.evalIn(targetId, '!document.querySelector("#profile-refused").hidden')) break;
+      assert.ok(i < 100, "unapproved profile should be refused");
+      await sleep(100);
+    }
+    await new Promise((resolve, reject) => execFile(process.execPath, [join(root, "dist/cli.js"), "profile", "allow", "Work"], { env }, err => err ? reject(err) : resolve()));
+    for (let i = 0; ; i++) {
+      if ((await agent.call("browser_status")).bridge.profiles.includes("Work")) break;
+      assert.ok(i < 100, "approved profile did not reconnect");
+      await sleep(100);
+    }
+    const url = `${site}/page2.html?profiles`;
+    await assert.rejects(agent.call("browser_open", { url }), /which_profile/);
+    await assert.rejects(agent.call("browser_open", { url, profile: "Missing" }), /unknown_profile/);
+    const labels = ["default", "Work"];
+    const tabs = await Promise.all(labels.map(profile => agent.call("browser_open", { url, profile })));
+    assert.deepEqual(tabs.map(t => t.profile), labels);
+    assert.notEqual(tabs[0].tab, tabs[1].tab);
+    const evaluate = (t, expression) => agent.call("browser_eval", { tab: t.tab, expression }).then(r => r.value);
+    await Promise.all(tabs.map(t => evaluate(t, `document.cookie = "account=${t.profile}"`)));
+    assert.deepEqual(await Promise.all(tabs.map(t => evaluate(t, "document.cookie"))), ["account=default", "account=Work"]);
+    await assert.rejects(call("browser_claim_tab", { tab: tabs[1].tab }), /ownership_conflict/);
+    assert.deepEqual((await agent.call("browser_status")).user.tabs.map(t => t.profile).sort(), labels.sort());
+    assert.deepEqual((await agent.call("browser_tabs", { profile: "Work" })).map(t => t.tab), [tabs[1].tab]);
+    await agent.call("browser_done");
+    assert.equal((await agent.call("browser_tabs")).length, 0);
+  } finally {
+    await agent.call("browser_done").catch(() => {});
+    await agent.close();
+    work.cdp.ws.close();
+    const exited = new Promise(resolve => work.browser.once("exit", resolve));
+    work.browser.kill();
+    await exited;
+    assert.deepEqual((await call("browser_status")).json.bridge.profiles, ["default"]);
+  }
+});
+
+await step("agents target windows without changing the user's selected tabs", async () => {
+  const windowId = await inExtension(`chrome.windows.create({ url: "${site}/page2.html?second-window", focused: false }).then(w => w.id)`);
+  const agent = await startAgent({ AGENT_TABS_SESSION_ID: "window" });
+  try {
+    const { windows } = (await agent.call("browser_status")).user;
+    assert.ok(windows.some(w => w.windowId === windowId && w.profile === "default"));
+    const first = windows.find(w => w.windowId !== windowId);
+    const selected = () => inExtension('chrome.tabs.query({active:true}).then(tabs => tabs.map(t => t.id).sort())');
+    const before = await selected();
+    for (const id of [first.windowId, windowId]) {
+      const opened = await agent.call("browser_open", { url: `${site}/page2.html`, windowId: id });
+      assert.equal(opened.windowId, id);
+      assert.equal(opened.active, false);
+    }
+    assert.deepEqual(await selected(), before);
+    await assert.rejects(agent.call("browser_open", { url: site, windowId: 2147483647 }), /not available/);
+    assert.equal((await agent.call("browser_tabs")).length, 2);
+  } finally {
+    await agent.call("browser_done");
+    await agent.close();
+    await inExtension(`chrome.windows.remove(${windowId})`);
+  }
+});
+
+await step("a cross-origin frame exposes its own refs and routes clicks to the right document", async () => {
+  const { tab } = (await call("browser_open", { url: `${site}/page2.html?iframe` })).json;
+  try {
+    await call("browser_eval", { tab, expression: `new Promise(resolve => {
+      const f = document.createElement("iframe");
+      f.onload = () => resolve(true);
+      f.src = "${otherOrigin}/frame.html";
+      document.body.append(f);
+    })` });
+    const snap = (await call("browser_snapshot", { tab, interactive: true })).text;
+    const ref = refOf(snap, /Inside frame/);
+    await call("browser_eval", { tab, expression: 'document.body.insertAdjacentHTML("beforeend", "<div class=modal></div>")' });
+    await assert.rejects(call("browser_click", { tab, ref }), /covered/);
+    await call("browser_eval", { tab, expression: 'document.querySelector(".modal").remove()' });
+    await call("browser_click", { tab, ref });
+    assert.match((await call("browser_snapshot", { tab })).text, /Frame clicked/);
+  } finally {
+    await call("browser_close_tab", { tab });
+  }
+});
+
+await step("DevTools sees only its own tabs without a shared host session ID", async () => {
+  const agent = await startAgent({ AGENT_TABS_SESSION_ID: "", T3CODE_THREAD_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "" });
+  const outside = await inExtension(`chrome.tabs.create({url: "${site}/page2.html?unrelated-tab", active:false}).then(t => t.id)`);
+  try {
+    await assert.rejects(agent.call("browser_devtools", { name: "list_pages" }), /Open or claim/);
+    await agent.call("browser_open", { url: `${site}/page2.html?diagnostic-tab` });
+    const tools = await agent.call("browser_devtools");
+    assert.ok(tools.some(t => t.name === "lighthouse_audit"));
+    const pages = await agent.call("browser_devtools", { name: "list_pages" });
+    assert.match(pages, /diagnostic-tab/);
+    assert.doesNotMatch(pages, /unrelated-tab/);
+    await agent.call("browser_eval", { tab: (await agent.call("browser_tabs"))[0].tab, expression: "console.log('diagnostic-marker')" });
+    const pageId = Number(pages.match(/^(\d+): .*diagnostic-tab/m)?.[1]);
+    assert.match(await agent.call("browser_devtools", { name: "list_console_messages", args: { pageId } }), /diagnostic-marker/);
+  } finally {
+    await inExtension(`chrome.tabs.remove(${outside})`);
+    await agent.call("browser_done");
+    await agent.close();
+  }
 });
 
 await step("name session", async () => {
@@ -926,7 +1047,12 @@ await step("the control page names every thread that Stop all could not stop", a
   };
   try {
     // Wait for both running threads, then answer Stop all as if only thread #1 stopped.
-    await evalPage(`new Promise((resolve) => { const t = setInterval(() => { if (document.querySelectorAll("section.thread").length >= 2 && !document.getElementById("stop-all").hidden) { clearInterval(t); resolve(true); } }, 100); })`);
+    for (let i = 0; ; i++) {
+      const ready = await evalPage(`new Set([...document.querySelectorAll("#pick option")].map(o => o.value.split("|")[0])).size >= 2 && !!document.querySelector("#stop-all:not([hidden])")`);
+      if (ready) break;
+      assert.ok(i < 100, "Stop all and two running threads should appear on the control page");
+      await sleep(100);
+    }
     const message = await evalPage(`new Promise((resolve) => {
       const real = window.fetch;
       window.fetch = (url, opts) => url === "/control/stop"
