@@ -44,8 +44,6 @@ const OFFSCREEN_URL = "offscreen.html";
 // Chrome stops this service worker whenever it is idle and starts it again on the next event,
 // while the offscreen document keeps the connection. So never assume: ask it (refreshTransport).
 let transportConnected = false;
-/** The daemon turned this profile's label away: it has to be allowed there first. */
-let transportRefused = false;
 
 async function ensureOffscreen(recreate = false): Promise<void> {
   const { port, profile } = await getSettings();
@@ -73,10 +71,20 @@ function setBadge(): void {
 }
 
 /** Ask the offscreen document whether it is connected, and show that on the toolbar icon. */
-async function refreshTransport(): Promise<void> {
-  const connected = await chrome.runtime.sendMessage({ kind: "transport-query" }).catch(() => undefined);
-  if (typeof connected === "boolean") transportConnected = connected;
+async function refreshTransport() {
+  const state = await chrome.runtime.sendMessage({ kind: "transport-query" }).catch(() => undefined);
+  transportConnected = !!state?.connected;
   setBadge();
+  return state;
+}
+
+// Offscreen documents only have chrome.runtime. Keep the email and raw account
+// ID out of messages, URLs, extension storage and agent-visible state.
+async function profileAccountHash(): Promise<string | undefined> {
+  const { id } = await chrome.identity.getProfileUserInfo({ accountStatus: chrome.identity.AccountStatus.ANY });
+  if (!id) return;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function postEvent(msg: EventMessage): void {
@@ -171,12 +179,15 @@ async function handleRpc(req: RequestMessage): Promise<ResponseMessage> {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   switch (message?.kind) {
+    case "profile-account":
+      if (sender.url?.split("?")[0] !== chrome.runtime.getURL(OFFSCREEN_URL)) return false;
+      profileAccountHash().then(hash => sendResponse({ hash }), () => sendResponse(null));
+      return true;
     case "rpc":
       handleRpc(message.msg).then(sendResponse);
       return true;
     case "transport":
       transportConnected = !!message.connected;
-      transportRefused = !!message.refused;
       setBadge();
       return false;
     case "open-thread": {
@@ -231,10 +242,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           })),
         );
         // Ask the transport itself: this worker may have restarted since it last reported.
-        const connected = await chrome.runtime.sendMessage({ kind: "transport-query" }).catch(() => transportConnected);
-        transportConnected = !!connected;
-        setBadge();
-        sendResponse({ connected: transportConnected, refused: transportRefused, settings: await getSettings(), sessions: withTabs, version: chrome.runtime.getManifest().version });
+        const transport = await refreshTransport();
+        sendResponse({ ...transport, settings: await getSettings(), sessions: withTabs, version: chrome.runtime.getManifest().version });
       })();
       return true;
     case "popup-action":
@@ -434,6 +443,9 @@ chrome.tabGroups.onUpdated.addListener(async (group) => {
 
 // ---- Lifecycle ---------------------------------------------------------------------------
 
+chrome.identity.onSignInChanged.addListener(async () => {
+  if (!(await getSettings()).profile) await ensureOffscreen(true);
+});
 chrome.runtime.onInstalled.addListener(() => void ensureOffscreen());
 chrome.runtime.onStartup.addListener(() => void ensureOffscreen());
 chrome.alarms.create("keepalive", { periodInMinutes: 0.5 });

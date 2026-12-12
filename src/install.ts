@@ -110,7 +110,8 @@ export function extensionSteps(): string {
     "  1. Open chrome://extensions and turn on Developer mode (top right).",
     `  2. Click "Load unpacked" and pick: ${EXTENSION_DIR}`,
     `  3. Check that the ID is ${EXTENSION_ID}. Pin "Agent Tabs" to the toolbar to see its status.`,
-    "  4. For several profiles, enter a unique name in each popup and allow those labels with the profile allow command.",
+    "  4. Leave the popup name blank to detect Chrome’s profile name. Enter an override if Chrome is signed out or the match is ambiguous.",
+    "  5. Allow additional names with the profile allow command, matching the spelling and case shown.",
     "Run doctor to check the connected names. Start a new agent session and ask for browser_status.",
   ].join("\n");
 }

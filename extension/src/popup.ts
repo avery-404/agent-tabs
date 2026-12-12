@@ -3,8 +3,8 @@ import type { Session, Settings } from "./sessions";
 
 interface PopupState {
   connected: boolean;
-  /** The daemon does not know this profile's name yet. */
-  refused: boolean;
+  name?: string;
+  problem?: "refused" | "duplicate" | "unknown";
   settings: Settings;
   version: string;
   sessions: Array<Session & { tabs: Array<{ tabId: number; title?: string; url?: string; controlled: boolean }> }>;
@@ -27,12 +27,15 @@ async function action(payload: Record<string, unknown>) {
 async function render() {
   const state: PopupState = await chrome.runtime.sendMessage({ kind: "popup-state" });
   const status = $("#status");
-  status.textContent = state.connected ? "Connected" : state.refused ? "Name not allowed yet" : "Waiting for an agent";
-  $("#profile-refused").hidden = !state.refused;
-  $("#profile-refused").textContent = state.settings.profile
-    ? "Allow this exact name with the profile allow command on this computer."
-    : "Enter an allowed profile name above, then press Enter.";
+  const problem = state.problem;
+  status.textContent = state.connected ? "Connected" : problem ? "Setup needed" : "Waiting for an agent";
+  const hint = $("#profile-refused");
+  hint.hidden = !problem;
+  if (problem === "refused") hint.textContent = `Allow “${state.name}” with the profile allow command, or enter an allowed name.`;
+  if (problem === "duplicate") hint.textContent = "Another profile is using this name. Enter a unique name.";
+  if (problem === "unknown") hint.textContent = "Couldn’t match a unique Chrome profile. Enter a name manually.";
   const profile = $<HTMLInputElement>("#profile");
+  profile.placeholder = state.name || "Automatic";
   if (document.activeElement !== profile) profile.value = state.settings.profile;
   status.className = `status ${state.connected ? "on" : "off"}`;
   $("#version").textContent = `v${state.version}`;

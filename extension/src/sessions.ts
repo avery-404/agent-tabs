@@ -44,8 +44,7 @@ export interface Settings {
    * one tab leaves it ungrouped (quick tasks stay out of the way); the group appears with its
    * second tab. */
   groupMode: "always" | "multi";
-  /** The name the user gave this Chrome profile ("work", "personal"), so agents can be told which
-   * profile to use. Empty: not named; fine while only one profile has the extension. */
+  /** Optional override. An empty string enables Chrome profile detection. */
   profile: string;
 }
 

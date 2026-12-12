@@ -20,7 +20,7 @@ The user browser refuses anything that is not a web page: `chrome://` and other 
 
 1. The tab group is named automatically (after the thread in T3 Code, otherwise after the project folder). Only call `browser_name_session({title})` if the user wants another name.
 2. `browser_open({url})`, or `browser_tabs({scope: "all"})` + `browser_claim_tab({tab})` to work in a tab the user already has open.
-   If the user has several Chrome profiles connected (`browser_status` lists them), pass `profile` to `browser_open`. Use the one the user named; if they did not name one, ask them. Never pick one yourself. Filter `browser_tabs` by that profile. For a requested window, take `windowId` from `browser_status` and pass it to `browser_open`. Leave focus off unless requested.
+   If the user has several Chrome profiles connected (`browser_status` lists them), pass `profile` to `browser_open`. Use the one the user named; if they did not name one, ask them. Never pick one yourself. Use the exact reported label, including case. If the name is missing or ambiguous, ask the user to check the popup and set a unique override. Filter `browser_tabs` by that profile. For a requested window, take `windowId` from `browser_status` and pass it to `browser_open`. Leave focus off unless requested.
 3. `browser_snapshot({tab})` (add `interactive: true` for a shorter list). Lines look like `- button "Send" [ref=e6]`.
 4. Act with refs: `browser_click`, `browser_type` (`submit: true` presses Enter), `browser_select`, `browser_press`, `browser_scroll`, `browser_hover`, `browser_upload`.
 5. Snapshot again before the next action. Never reuse refs after the page changed; never guess one.

@@ -273,6 +273,13 @@ await step("extension connects to the daemon", async () => {
   throw new Error("extension never connected");
 });
 
+await step("a signed-out Chrome profile uses default without storing an override", async () => {
+  const signedOut = await inExtension(`chrome.identity.getProfileUserInfo({accountStatus: "ANY"}).then(info => !info.id)`);
+  assert.ok(signedOut);
+  assert.deepEqual((await call("browser_status")).json.bridge.profiles, ["default"]);
+  assert.equal(await inExtension('chrome.storage.local.get("settings").then(v => v.settings?.profile || "")'), "");
+});
+
 await step("two Chrome profiles keep the same site isolated and refuse ambiguous opens", async () => {
   // Separate user data directories exercise two real extension stores and cookie jars.
   const work = await launchChrome(join(tmp, "work"));
@@ -297,6 +304,7 @@ await step("two Chrome profiles keep the same site isolated and refuse ambiguous
       assert.ok(i < 100, "approved profile did not reconnect");
       await sleep(100);
     }
+    assert.equal(await work.cdp.evalIn(targetId, 'document.querySelector("#profile").value'), "Work");
     const url = `${site}/page2.html?profiles`;
     await assert.rejects(agent.call("browser_open", { url }), /which_profile/);
     await assert.rejects(agent.call("browser_open", { url, profile: "Missing" }), /unknown_profile/);

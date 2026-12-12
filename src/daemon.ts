@@ -17,7 +17,7 @@ import { CallStats } from "./stats.js";
 import { ActivityLog, CONTROL_COOKIE, CONTROL_CSS, CONTROL_HTML, CONTROL_JS, SIGN_IN_TTL_MS, SignInCodes, controlCookieValue, readCookie, sameSecret, signInPage } from "./control.js";
 import { checkListenAddress, isLoopbackAddress, materializeUploads, readDaemonConfig, type InlineFile } from "./remote.js";
 import { DAEMON_FILE, HOME, LOG_FILE, PORT, ensureHome, readOrCreateToken } from "./paths.js";
-import { DEFAULT_PROFILE, admitsProfile } from "./profiles.js";
+import { DEFAULT_PROFILE, admitsProfile, chromeUserDataDir, detectProfile } from "./profiles.js";
 import {
   EXTENSION_ID,
   PROTOCOL_VERSION,
@@ -148,7 +148,7 @@ export class Daemon {
   /** One-time links that sign a device in to the control page (see `control.link`). */
   readonly signInCodes = new SignInCodes();
 
-  constructor(private readonly port = PORT) {}
+  constructor(private readonly port = PORT, private readonly chromeDirectory = chromeUserDataDir()) {}
 
   async start(): Promise<void> {
     ensureHome();
@@ -453,10 +453,16 @@ export class Daemon {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" }));
-      } else if (msg.type === "hello") {
+      } else if (msg.type === "hello" || msg.type === "profile.hello") {
         if (label !== undefined) return;
         const hello = msg;
-        const name = String(hello.profile ?? "").trim() || DEFAULT_PROFILE;
+        const name = String(hello.profile ?? "").trim() || (hello.accountHash === undefined
+          ? DEFAULT_PROFILE
+          : detectProfile(hello.accountHash, this.chromeDirectory));
+        if (!name) {
+          ws.close(4004, "set a unique profile name in the popup");
+          return;
+        }
         const current = this.profiles.get(name);
         if (!current || current.ws === ws) {
           // Decided at once, so what the extension sends right after its hello already counts.
@@ -512,7 +518,13 @@ export class Daemon {
   /** Makes the connection the profile `label` (replacing a dead one), unless that label is not allowed yet. */
   private admit(ws: WebSocket, hello: HelloMessage, label: string): string | undefined {
     if (ws.readyState !== WebSocket.OPEN) return undefined;
-    if (!admitsProfile(label)) {
+    const allowed = admitsProfile(label);
+    // Older extensions expect a request immediately after hello. New ones wait for
+    // a label so an old daemon cannot silently route them as "default".
+    if (hello.type === "profile.hello") {
+      ws.send(JSON.stringify({ type: "profile.name", name: label, allowed } satisfies WireMessage));
+    }
+    if (!allowed) {
       this.refusedProfiles.add(label);
       log("refused a profile that is not allowed yet", { profile: label });
       ws.close(4003, "profile not allowed");

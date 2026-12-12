@@ -1,5 +1,6 @@
 // The daemon is the security boundary: only the pinned extension may connect as the browser,
 // and only local processes holding the token (and no web Origin) may drive it.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { connect as tcpConnect } from "node:net";
@@ -86,7 +87,7 @@ beforeAll(async () => {
   // A file a remote agent uploaded before the daemon restarted.
   mkdirSync(join(OLD_UPLOAD, ".."), { recursive: true });
   writeFileSync(OLD_UPLOAD, "old");
-  daemon = new Daemon(PORT);
+  daemon = new Daemon(PORT, process.env.AGENT_TABS_HOME!);
   await daemon.start();
 });
 afterAll(() => {
@@ -783,6 +784,71 @@ describe("Chrome profiles", () => {
     await closeAndWait(work.ext);
     await closeAndWait(first.ext);
     await extensionGone();
+  });
+
+  it("detects the local name, applies the allow-list and only reports the label to agents", async () => {
+    const { allowProfile } = await import("../../src/profiles");
+    const id = "100000000000000000001";
+    const accountHash = createHash("sha256").update(id).digest("hex");
+    const path = join(process.env.AGENT_TABS_HOME!, "Local State");
+    const info_cache = {
+      Default: { gaia_id: "100000000000000000002", name: "Unrelated" },
+      "Profile 2": { gaia_id: id, name: "Design", user_name: "test@example.org" },
+    };
+    writeFileSync(path, JSON.stringify({ profile: { info_cache } }));
+    const hello = JSON.stringify({ type: "profile.hello", role: "extension", protocol: 1, accountHash });
+    const denied = await connect("/extension", ORIGIN);
+    const rejected = new Promise<number>(resolve => denied.once("close", resolve));
+    const reply = next(denied);
+    denied.send(hello);
+    expect(await reply).toEqual({ type: "profile.name", name: "Design", allowed: false });
+    expect(await rejected).toBe(4003);
+
+    allowProfile("Design");
+    const ext = await connect("/extension", ORIGIN);
+    const client = await connect("/client", { authorization: `Bearer ${daemon.token}` });
+    try {
+      const accepted = next(ext);
+      ext.send(hello);
+      expect(await accepted).toEqual({ type: "profile.name", name: "Design", allowed: true });
+      const { result } = await ask(client, 1, "daemon.status");
+      expect(result.profiles).toEqual(["Design"]);
+      const opened = answerNext(ext, "tabs.open", { tabId: 814, title: "Draft" });
+      const tab = await ask(client, 2, "tabs.open", { profile: "Design", url: "https://example.org/" });
+      await opened;
+      expect(tab.result.profile).toBe("Design");
+      for (const secret of [id, accountHash, "test@example.org", "Unrelated"]) {
+        expect(JSON.stringify([result, tab])).not.toContain(secret);
+      }
+    } finally {
+      client.close();
+      await closeAndWait(ext);
+    }
+  });
+
+  it("requires a manual label when a signed-in account or name cannot be matched uniquely", async () => {
+    const path = join(process.env.AGENT_TABS_HOME!, "Local State");
+    const first = { name: "Shared", gaia_id: "100000000000000000003" };
+    const accountHash = createHash("sha256").update(first.gaia_id).digest("hex");
+    const other = { name: "Other", gaia_id: "100000000000000000004" };
+    for (const info_cache of [
+      { Default: first, "Profile 1": { ...first, name: "Second" } },
+      { Default: first, "Profile 1": { ...other, name: first.name } },
+      { Default: other },
+      null,
+    ]) {
+      writeFileSync(path, info_cache ? JSON.stringify({ profile: { info_cache } }) : "{");
+      const ext = await connect("/extension", ORIGIN);
+      const rejected = new Promise<number>(resolve => ext.once("close", resolve));
+      ext.send(JSON.stringify({ type: "profile.hello", role: "extension", protocol: 1, accountHash }));
+      expect(await rejected).toBe(4004);
+    }
+    writeFileSync(path, "{");
+    const manual = await connect("/extension", ORIGIN);
+    const reply = next(manual);
+    manual.send(JSON.stringify({ type: "profile.hello", role: "extension", protocol: 1, profile: "default" }));
+    expect(await reply).toEqual({ type: "profile.name", name: "default", allowed: true });
+    await closeAndWait(manual);
   });
 
   it("asks which profile to open a tab in when several are connected, and keeps each tab's calls in its profile", async () => {

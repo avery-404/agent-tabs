@@ -4,7 +4,7 @@ Give Claude Code, Codex, Cursor or T3 Code a background tab in the Chrome profil
 
 <img src="https://raw.githubusercontent.com/earcherc/agent-tabs/main/docs/agent-tabs.gif" align="right" width="276" alt="Two agents checking a signup form and an upload page in separate Chrome tab groups">
 
-- **Choose the account.** Name your Chrome profiles and tell the agent which one to use. It can also target a specific window.
+- **Choose the account.** Agent Tabs detects signed-in Chrome profile names. Tell the agent which one to use. It can also target a specific window.
 - **Run several agents.** Each session gets a numbered group. Press **Esc** in an agent tab to take over.
 - **Inspect performance.** Run Lighthouse, capture a trace or inspect console messages through the same MCP server.
 - **Use a clean browser** for public sites and tests with `browser: "isolated"`.
@@ -39,7 +39,9 @@ pnpm run setup --t3
 
 **Load the extension** once per profile. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and choose the `extension/dist` folder printed by setup. Pin **Agent Tabs**. Its ID is `pmpopmhcfjedcelgbmllmfjomgjkemnl`.
 
-**Using multiple profiles?** Give each a unique name in the extension popup and press Enter. Allow exactly those names on this computer, for example `node dist/cli.js profile allow Work Personal Projects`.
+**Leave the profile field blank** to use the name Chrome already has. If the popup asks for a name, enter a unique label and press Enter. Allow additional profiles by their exact names, for example `node dist/cli.js profile allow Work Personal Projects`. Quote names containing spaces.
+
+**Upgrading from 0.1?** After rebuilding, run `node dist/cli.js stop` when your agents are idle. Run `node dist/cli.js doctor` to start the new daemon. Reload Agent Tabs at `chrome://extensions` in each profile and approve the new email permission. Existing manual labels still take priority. Clear a label and press Enter to switch to automatic detection.
 
 **Check the connection** with `node dist/cli.js doctor`. Verify the names it reports, then start a new agent session. Try “Open example.com in my Personal profile in the background and tell me the page title.”
 
@@ -113,7 +115,9 @@ Ask your agent to follow [AGENTS.md](AGENTS.md) for your chosen client. You stil
 - Call `browser_tabs({profile: "Work", scope: "all"})` to list only that profile’s web tabs. Use `browser_open({profile: "Work", windowId: 42, url: "https://example.com"})` with an actual window ID from status. An invalid window fails without opening a fallback tab.
 - Separate sessions can run in parallel. Agents sharing one session should each use their own tab, close only that tab and leave `browser_done` to the parent.
 
-The first label to connect is allowed automatically if the allow-list is empty. An unnamed profile uses `default`. You can pre-allow named profiles before loading the extension. Labels are user-supplied. Check the account on the site before a consequential action.
+When the field is blank, Agent Tabs looks up the primary Chrome account on connection, even if Sync is off. It checks Chrome Stable’s local profile metadata on macOS, Windows or Linux. If the account or name matches multiple profiles, the metadata is unavailable, or you use a custom Chrome data directory, set a manual name in the popup. Signed-out profiles use `default` until you give them a name. After renaming a profile in Chrome, reload the extension.
+
+The first name is allowed automatically when the allow-list is empty. You can pre-allow names before loading the extension. Changing the name does not approve a new label. Always check the active account on the website before a consequential action.
 
 ## Chrome DevTools
 
@@ -169,6 +173,7 @@ The isolated browser is driven by [agent-browser](https://github.com/vercel-labs
 
 Nothing asks you before an agent acts in a signed-in tab. Connect only the profiles you want agents in.
 
+- Chrome asks for `identity` and `identity.email` because [its profile API](https://developer.chrome.com/docs/extensions/reference/api/identity#method-getProfileUserInfo) requires both to read an account ID. The extension discards the email. For automatic detection it sends a SHA-256 hash of the account ID to the local daemon, which matches it against Chrome’s `Local State` file. Agent Tabs does not save or log the ID or hash. Agents see the profile label, which may itself contain personal information. A manual override skips the account lookup.
 - The daemon listens on `127.0.0.1`, plus private addresses you add with `remote --listen`. The extension endpoint accepts loopback connections only.
 - The browser side accepts exactly one Origin, the extension's pinned ID. Web pages cannot forge it.
 - Local clients need the random token in `~/.agent-tabs/token`. A connection that carries a web Origin is refused even with the token.

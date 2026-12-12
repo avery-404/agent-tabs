@@ -10,10 +10,11 @@ const port = Number(params.get("port") ?? 47723);
 // passes the version in the URL. (Calling getManifest() here threw inside onopen, so the hello,
 // the "connected" badge report and the keep-alive pings never happened.)
 const version = params.get("version") ?? "";
-/** The user's name for this Chrome profile; the daemon tells profiles apart by it. */
+/** Empty means detect the name from the primary Chrome account. */
 const profile = params.get("profile") ?? "";
-/** Close code the daemon uses for a profile label that is not allowed there yet. */
-const PROFILE_NOT_ALLOWED = 4003;
+let connected = false;
+let name = "";
+let problem: "refused" | "duplicate" | "unknown" | undefined;
 let ws: WebSocket | null = null;
 let retryMs = 1000;
 let pingTimer: number | undefined;
@@ -27,19 +28,26 @@ function failAsks(message: string): void {
   asks.clear();
 }
 
-function report(connected: boolean, refused = false): void {
-  chrome.runtime.sendMessage({ kind: "transport", connected, refused }).catch(() => {});
+function report(ready: boolean): void {
+  connected = ready;
+  chrome.runtime.sendMessage({ kind: "transport", connected }).catch(() => {});
 }
 
 function connect(): void {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/extension`);
   ws = socket;
 
-  socket.onopen = () => {
-    retryMs = 1000;
+  socket.onopen = async () => {
+    const account = profile ? {} : await chrome.runtime.sendMessage({ kind: "profile-account" }).catch(() => null);
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (!account) {
+      socket.close(4004, "profile lookup unavailable");
+      return;
+    }
     socket.send(
       JSON.stringify({
-        type: "hello",
+        type: "profile.hello",
+        accountHash: account.hash,
         role: "extension",
         protocol: PROTOCOL_VERSION,
         version,
@@ -47,7 +55,6 @@ function connect(): void {
         profile,
       } satisfies WireMessage),
     );
-    report(true);
     clearInterval(pingTimer);
     pingTimer = window.setInterval(() => socket.readyState === WebSocket.OPEN && socket.send('{"type":"ping"}'), 20_000);
   };
@@ -59,12 +66,19 @@ function connect(): void {
     } catch {
       return;
     }
+    if (msg.type === "profile.name") {
+      name = msg.name;
+      problem = msg.allowed ? undefined : "refused";
+      if (msg.allowed) retryMs = 1000;
+      report(msg.allowed);
+      return;
+    }
     if (msg.type === "response") {
       asks.get(msg.id)?.(msg);
       asks.delete(msg.id);
       return;
     }
-    if (msg.type !== "request") return;
+    if (!connected || msg.type !== "request") return;
     const response = await chrome.runtime.sendMessage({ kind: "rpc", msg: msg as RequestMessage }).catch((err: unknown) => ({
       type: "response",
       id: msg.type === "request" ? msg.id : 0,
@@ -77,7 +91,12 @@ function connect(): void {
     clearInterval(pingTimer);
     failAsks("Lost the connection to Agent Tabs. Tell the agent in its chat.");
     if (ws === socket) ws = null;
-    report(false, ev.code === PROFILE_NOT_ALLOWED);
+    if (ev.code === 4001) problem = "duplicate";
+    else if (ev.code === 4004) {
+      problem = "unknown";
+      name = "";
+    }
+    report(false);
     setTimeout(connect, retryMs);
     retryMs = Math.min(retryMs * 1.5, 5000);
   };
@@ -86,11 +105,11 @@ function connect(): void {
 
 // Service worker -> daemon events (CDP events for the relay, interrupts, tab changes).
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.kind === "event" && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message.msg));
-  if (message?.kind === "transport-query") sendResponse(ws?.readyState === WebSocket.OPEN);
+  if (message?.kind === "event" && connected && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message.msg));
+  if (message?.kind === "transport-query") sendResponse({ connected, name, problem });
   if (message?.kind === "ask") {
     const socket = ws;
-    if (socket?.readyState !== WebSocket.OPEN) {
+    if (!connected || socket?.readyState !== WebSocket.OPEN) {
       sendResponse({ type: "response", id: 0, error: { message: "Agent Tabs is not connected to its bridge right now. Tell the agent in its chat.", code: "no_daemon" } });
       return false;
     }

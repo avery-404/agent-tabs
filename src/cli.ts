@@ -22,7 +22,7 @@ Usage:
   agent-tabs extension-path                            Print the unpacked extension folder
   agent-tabs reload-extension                          Make Chrome load the freshly built extension
   agent-tabs control                                   Print the link to the control page (what agents do, Stop)
-  agent-tabs profile allow <label> [label...]          Allow Chrome profiles by their exact popup names
+  agent-tabs profile allow <label> [label...]          Allow detected Chrome names or manual overrides
   agent-tabs remote [--listen <ip> | --no-listen]      On the machine with Chrome: let agents on other machines use it
   agent-tabs remote-link <url> | --off                 On an agent machine: use the Chrome on another machine (asks for the token)
   agent-tabs stop                                      Stop the local daemon (the next browser call starts it again)
@@ -152,7 +152,7 @@ async function main(argv: string[]): Promise<void> {
         process.exitCode = 1;
       }
       for (const label of s.refusedProfiles) {
-        console.log(`→ Profile ${JSON.stringify(label)} is waiting. Check the popup name and allow it only if you recognize it.`);
+        console.log(`→ A connection as ${JSON.stringify(label)} was refused. Only allow it if that name still appears in your popup and you recognize it.`);
       }
       if (s.stats) console.log(`
 Calls into Chrome since the daemon started:

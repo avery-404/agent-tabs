@@ -63,12 +63,14 @@ export interface EventMessage {
 }
 
 export interface HelloMessage {
-  type: "hello";
+  type: "hello" | "profile.hello";
   role: "extension" | "client";
   protocol: number;
   version?: string;
   userAgent?: string;
-  /** Extension only: the label the user gave this Chrome profile ("work", "personal"). */
+  /** Only used for automatic detection on the local extension socket. */
+  accountHash?: string;
+  /** An explicit popup label always wins. */
   profile?: string;
 }
 
@@ -76,7 +78,7 @@ export interface PingMessage {
   type: "ping" | "pong";
 }
 
-export type WireMessage = RequestMessage | ResponseMessage | EventMessage | HelloMessage | PingMessage;
+export type WireMessage = { type: "profile.name"; name: string; allowed: boolean } | RequestMessage | ResponseMessage | EventMessage | HelloMessage | PingMessage;
 
 /** Methods the extension implements. Params are documented in extension/src/commands.ts. */
 export const EXTENSION_METHODS = [

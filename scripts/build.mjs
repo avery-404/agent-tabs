@@ -58,7 +58,7 @@ function manifest() {
     background: { service_worker: "background.js" },
     action: { default_popup: "popup.html", default_title: "Agent Tabs", default_icon: icons() },
     icons: icons(),
-    permissions: ["debugger", "tabs", "tabGroups", "scripting", "storage", "offscreen", "alarms", "webNavigation"],
+    permissions: ["identity", "identity.email", "debugger", "tabs", "tabGroups", "scripting", "storage", "offscreen", "alarms", "webNavigation"],
     host_permissions: ["<all_urls>"],
     web_accessible_resources: [],
   };
