@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Agent Tabs</title>
+  <link rel="stylesheet" href="ui.css" />
+</head>
+<body class="popup">
+  <header>
+    <div class="brand"><img src="icons/icon48.png" alt="" width="20" height="20" /> Agent Tabs</div>
+    <span id="status" class="status">…</span>
+  </header>
+
+  <section>
+    <div class="row-head">
+      <h2>Agent threads</h2>
+      <button id="stop-all" class="ghost small" hidden>Stop all</button>
+    </div>
+    <ul id="sessions" class="list"></ul>
+    <p id="no-sessions" class="muted">No agent is using the browser. Ask your agent to do something on the web: it works on web pages in its own tab group.</p>
+  </section>
+
+  <section>
+    <label class="field">
+      <span>This Chrome profile's name<br /><small class="muted">For example "work" or "personal". Needed when more than one of your profiles has this extension, so agents can be told which one to use.</small></span>
+      <input type="text" id="profile" placeholder="default" maxlength="32" autocomplete="off" spellcheck="false" />
+    </label>
+    <p id="profile-refused" class="muted" hidden>Allow this name once, in a terminal on this computer: <code id="profile-allow"></code></p>
+  </section>
+
+  <section>
+    <label class="toggle">
+      <input type="checkbox" id="group-first" checked />
+      <span>Group a thread's tabs from its first tab<br /><small class="muted">Off: a quick one-tab task stays ungrouped; the group appears with a second tab.</small></span>
+    </label>
+  </section>
+
+  <footer class="muted">
+    <span id="version"></span> · Esc on a controlled tab stops the agent
+  </footer>
+  <script src="popup.js"></script>
+</body>
+</html>

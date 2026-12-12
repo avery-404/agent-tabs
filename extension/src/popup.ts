@@ -1,0 +1,85 @@
+import { COLOR_HEX } from "./identity";
+import type { Session, Settings } from "./sessions";
+
+interface PopupState {
+  connected: boolean;
+  /** The daemon does not know this profile's name yet. */
+  refused: boolean;
+  settings: Settings;
+  version: string;
+  sessions: Array<Session & { tabs: Array<{ tabId: number; title?: string; url?: string; controlled: boolean }> }>;
+}
+
+const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
+
+function el(tag: string, props: Record<string, string> = {}, ...children: (Node | string)[]): HTMLElement {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) node.setAttribute(k, v);
+  node.append(...children);
+  return node;
+}
+
+async function action(payload: Record<string, unknown>) {
+  await chrome.runtime.sendMessage({ kind: "popup-action", ...payload });
+  await render();
+}
+
+async function render() {
+  const state: PopupState = await chrome.runtime.sendMessage({ kind: "popup-state" });
+  const status = $("#status");
+  status.textContent = state.connected ? "Connected" : state.refused ? "Name not allowed yet" : "Waiting for an agent";
+  $("#profile-refused").hidden = !state.refused;
+  $("#profile-allow").textContent = `agent-tabs profile allow ${state.settings.profile}`;
+  const profile = $<HTMLInputElement>("#profile");
+  if (document.activeElement !== profile) profile.value = state.settings.profile;
+  status.className = `status ${state.connected ? "on" : "off"}`;
+  $("#version").textContent = `v${state.version}`;
+
+  const list = $("#sessions");
+  list.replaceChildren();
+  for (const s of state.sessions) {
+    // The thread holds tabs and has not been stopped: Stop must work, even while the debugger is
+    // detached because the agent is idle.
+    const live = s.tabs.length > 0 && !s.interrupted;
+    const acting = s.tabs.some((t) => t.controlled);
+    const tabs = el("ul", { class: "tabs" });
+    for (const t of s.tabs) {
+      const item = el("li", { title: t.url ?? "" }, t.title || t.url || `Tab ${t.tabId}`);
+      item.addEventListener("click", () => chrome.tabs.update(t.tabId, { active: true }));
+      tabs.append(item);
+    }
+    const stop = el("button", { class: "ghost small" }, "Stop");
+    const show = el("button", { class: "ghost small", title: "Select this thread's tabs" }, "Show");
+    show.addEventListener("click", () => action({ action: "show", sessionId: s.id }));
+    if (!s.tabs.length) show.hidden = true;
+    // The thread's number in its colour: the same as its tab group, overlay and toolbar badge.
+    const chip = el("span", { class: "chip", style: `background:${COLOR_HEX[s.color ?? "purple"]}` }, s.num ? `#${s.num}` : "·");
+    const open = el("button", { class: "ghost small", title: "Open this thread in T3 Code" }, "Thread");
+    open.addEventListener("click", () => s.link && chrome.tabs.create({ url: s.link }));
+    if (!s.link) open.hidden = true;
+    stop.addEventListener("click", () => action({ action: "stop", sessionId: s.id }));
+    if (!live) stop.setAttribute("disabled", "");
+    list.append(
+      el(
+        "li",
+        { class: "session" },
+        el("div", { class: "row-head" }, chip, el("strong", {}, s.title), el("span", { class: `pill ${acting ? "on" : ""}` }, s.handback ? "your turn" : s.interrupted ? "stopped" : acting ? "in control" : live ? "idle" : "no tabs"), show, open, stop),
+        tabs,
+      ),
+    );
+  }
+  $("#no-sessions").hidden = state.sessions.length > 0;
+  $("#stop-all").hidden = !state.sessions.some((s) => s.tabs.length > 0 && !s.interrupted);
+  $<HTMLInputElement>("#group-first").checked = state.settings.groupMode !== "multi";
+}
+
+$("#stop-all").addEventListener("click", () => action({ action: "stop-all" }));
+// Off: a thread's single tab stays ungrouped (handy for quick tasks); the group appears with its second tab.
+$<HTMLInputElement>("#group-first").addEventListener("change", (e) =>
+  action({ action: "settings", patch: { groupMode: (e.target as HTMLInputElement).checked ? "always" : "multi" } }),
+);
+
+$<HTMLInputElement>("#profile").addEventListener("change", (e) => action({ action: "settings", patch: { profile: (e.target as HTMLInputElement).value.trim() } }));
+
+render();
+setInterval(render, 2000);
