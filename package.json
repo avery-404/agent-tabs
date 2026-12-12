@@ -1,6 +1,6 @@
 {
   "name": "agent-tabs",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Let your coding agents (Claude Code, Codex, Cursor, T3 Code) use your real, signed-in Chrome in their own background tabs.",
   "license": "MIT",
   "keywords": ["mcp", "chrome-extension", "browser-automation", "chrome-devtools", "coding-agents"],

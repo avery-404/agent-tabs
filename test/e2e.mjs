@@ -198,12 +198,12 @@ const env = {
 
 
 /** Another agent thread: its own MCP server process, as T3 Code would start it. */
-async function startAgent(extraEnv) {
+async function startAgent(extraEnv, defaultMeta) {
   const t = new StdioClientTransport({ command: process.execPath, args: [join(root, "dist", "cli.js"), "mcp"], env: { ...env, ...extraEnv }, stderr: "inherit" });
   const c = new Client({ name: "e2e-other", version: "0" });
   await c.connect(t);
-  const run = async (name, args = {}) => {
-    const r = await c.callTool({ name, arguments: args });
+  const run = async (name, args = {}, _meta = defaultMeta) => {
+    const r = await c.callTool({ name, arguments: args, _meta });
     const text = r.content.filter((x) => x.type === "text").map((x) => x.text).join("\n");
     if (r.isError) throw new Error(text);
     try {
@@ -212,7 +212,8 @@ async function startAgent(extraEnv) {
       return text; // snapshots are plain text
     }
   };
-  return { call: run, close: () => c.close() };
+  const as = meta => (name, args) => run(name, args, meta);
+  return { call: run, as, close: () => c.close() };
 }
 const transport = new StdioClientTransport({ command: process.execPath, args: [join(root, "dist", "cli.js"), "mcp"], env, stderr: "inherit" });
 const mcp = new Client({ name: "e2e", version: "0" });
@@ -393,6 +394,48 @@ await step("DevTools sees only its own tabs without a shared host session ID", a
   } finally {
     await inExtension(`chrome.tabs.remove(${outside})`);
     await agent.call("browser_done");
+    await agent.close();
+  }
+});
+
+await step("subagents on one MCP connection own separate groups, diagnostics and cleanup", async () => {
+  const agent = await startAgent({ AGENT_TABS_SESSION_ID: "", T3CODE_THREAD_ID: "shared-thread" });
+  const parent = agent.call;
+  const a = agent.as({ threadId: "019bddbb-3100-7777-8888-100000000001" });
+  const b = agent.as({ threadId: "019bddbb-3100-7777-8888-100000000002" });
+  const claude = agent.as({ "claudecode/agentId": "a134bca01234" });
+  const agents = [parent, a, b, claude, agent.as({ "claudecode/agentId": "a134bca01235" })];
+  try {
+    const tabs = await Promise.all(agents.map((run, i) => run("browser_open", { url: `${site}/page2.html?worker=${i}` })));
+    assert.equal(new Set(tabs.map(t => t.windowId)).size, 1);
+    const states = await Promise.all(agents.map(run => run("browser_status")));
+    assert.ok(states.every(s => s.user.session.group));
+    assert.equal(new Set(states.map(s => s.user.session.groupId)).size, agents.length);
+    assert.equal(new Set(states.map(s => s.user.session.color)).size, agents.length);
+    for (const [i, run] of agents.entries()) {
+      assert.deepEqual((await run("browser_tabs")).map(t => t.tab), [tabs[i].tab]);
+      const visible = await run("browser_tabs", { scope: "all" });
+      assert.deepEqual(visible.filter(t => t.url.includes("?worker=")).map(t => t.tab), [tabs[i].tab]);
+    }
+    const other = { tab: tabs[2].tab };
+    await assert.rejects(a("browser_claim_tab", other), /ownership_conflict/);
+    await assert.rejects(a("browser_close_tab", other), /not_owned/);
+    await assert.rejects(a("browser_snapshot", other), /not_owned/);
+    const pages = run => run("browser_devtools", { name: "list_pages" });
+    const [left, right] = await Promise.all([pages(a), pages(b)]);
+    assert.deepEqual(left.match(/worker=\d/g), ["worker=1"]);
+    assert.deepEqual(right.match(/worker=\d/g), ["worker=2"]);
+    await a("browser_done");
+    assert.deepEqual(await a("browser_tabs"), []);
+    assert.match(await pages(b), /worker=2/);
+    assert.deepEqual((await parent("browser_tabs")).map(t => t.tab), [tabs[0].tab]);
+    assert.deepEqual((await claude("browser_tabs")).map(t => t.tab), [tabs[3].tab]);
+    const unclaimed = await inExtension(`chrome.tabs.create({url: "${site}/page2.html?race", active:false}).then(t => t.id)`);
+    const claims = await Promise.allSettled([a, b].map(run => run("browser_claim_tab", { tab: unclaimed })));
+    assert.equal(claims.filter(r => r.status === "fulfilled").length, 1);
+    assert.match(claims.find(r => r.status === "rejected").reason.message, /ownership_conflict/);
+  } finally {
+    await Promise.allSettled(agents.map(run => run("browser_done")));
     await agent.close();
   }
 });
@@ -643,6 +686,22 @@ await step("isolated browser via agent-browser", async () => {
   assert.ok(shot.content.some((c) => c.type === "image"));
 });
 
+await step("closing one isolated browser leaves a sibling's clean browser running", async () => {
+  const agent = await startAgent({ AGENT_TABS_SESSION_ID: "isolated-workers" });
+  const first = agent.as({ threadId: "clean-a", progressToken: 1 });
+  const second = agent.as({ threadId: "clean-b", progressToken: 2 });
+  try {
+    await first("browser_open", { url: `${site}/form.html`, browser: "isolated" });
+    await second("browser_open", { url: `${site}/page2.html`, browser: "isolated" });
+    await agent.as({ threadId: "clean-b", progressToken: 3 })("browser_done");
+    assert.deepEqual(await second("browser_tabs"), []);
+    assert.deepEqual((await first("browser_tabs")).map(t => t.url), [`${site}/form.html`]);
+  } finally {
+    await Promise.allSettled([first("browser_done"), second("browser_done")]);
+    await agent.close();
+  }
+});
+
 await step("in a visible tab the cursor animates, and input still lands", async () => {
   const r = await call("browser_open", { url: `${site}/form.html`, focus: true });
   const t = r.json.tab;
@@ -682,14 +741,19 @@ await step("the tab group is named after the T3 Code thread, and settling the th
     const groupId = status.user.session.groupId;
     assert.equal(await groupOf(opened.tab), groupId);
 
+    const child = agent.as({ threadId: "019bddbb-3100-7777-8888-100000000003" });
+    const childTab = await child("browser_open", { url: `${site}/page2.html?child` });
+    assert.notEqual(await groupOf(childTab.tab), groupId);
     writeFileSync(settledFlag, "");
     let after;
     for (let i = 0; i < 30; i++) {
       await sleep(200);
       after = await agent.call("browser_status");
-      if (!after.user.tabs.length) break;
+      if (!after.user.tabs.length && !(await child("browser_tabs")).length) break;
     }
     assert.deepEqual(after.user.tabs, [], "the settled thread no longer owns the tab");
+    assert.deepEqual(await child("browser_tabs"), []);
+    await inExtension(`chrome.tabs.remove(${childTab.tab})`);
     assert.equal(await groupOf(opened.tab), groupId, "the tab stays open in its group");
     const attached = await inExtension(`chrome.debugger.getTargets().then(ts => ts.find(t => t.tabId === ${opened.tab})?.attached)`);
     assert.equal(attached, false, "the debugger is detached");
@@ -737,7 +801,7 @@ async function waitForSent(count) {
 const pageTarget = async (urlEnd) => (await user.send("Target.getTargets")).targetInfos.find((t) => t.type === "page" && t.url.endsWith(urlEnd));
 
 await step("the user hands a tab back from the page, and the note reaches the agent's T3 Code thread", async () => {
-  const agent = await startAgent({ AGENT_TABS_SESSION_ID: "e2e-handback", T3CODE_THREAD_ID: "e2e-handback", T3CODE_CLI_PATH: t3Cli, AGENT_TABS_SESSION_TITLE: "" });
+  const agent = await startAgent({ AGENT_TABS_SESSION_ID: "e2e-handback", T3CODE_THREAD_ID: "e2e-handback", T3CODE_CLI_PATH: t3Cli, AGENT_TABS_SESSION_TITLE: "" }, { threadId: "019bddbb-3100-7777-8888-100000000004" });
   try {
     const t = (await agent.call("browser_open", { url: `${site}/form.html?handback=1`, focus: true })).tab;
     for (let i = 0; i < 25 && !(await agent.call("browser_status")).user.session.link; i++) await sleep(200);

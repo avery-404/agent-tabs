@@ -12,13 +12,9 @@ import { allocateIdentity, COLOR_HEX, inkFor, isGroupColor, threadGroupTitle, ty
 import { createKeyedQueue } from "./serial";
 import { isUsableTabUrl, isWebUrl, notWebPageMessage } from "./urls";
 
-export interface Session {
-  id: string;
-  title: string;
+export interface Session extends SessionInfo {
   /** Set by browser_name_session; from then on the default title from the MCP env is ignored. */
   named?: boolean;
-  /** The thread in T3 Code (web link), when the MCP server could read it. */
-  link?: string;
   /** Number and colour that identify this thread in Chrome (group, overlay, badge); see identity.ts. */
   num?: number;
   color?: GroupColor;
@@ -110,6 +106,7 @@ export async function getSession(info: SessionInfo): Promise<Session> {
   }
   if (info.link && info.link !== s.link && isWebUrl(info.link)) {
     s.link = info.link;
+    s.threadId = info.threadId;
     await save();
   }
   return s;
@@ -121,10 +118,13 @@ export async function renameSession(s: Session, title: string): Promise<void> {
   if (s.groupId !== undefined) await chrome.tabGroups.update(s.groupId, { title: groupTitle(s) }).catch(() => {});
 }
 
+function tabOwner(tabId: number): Session | undefined {
+  for (const s of sessions.values()) if (s.tabIds.includes(tabId)) return s;
+}
+
 export async function sessionForTab(tabId: number): Promise<Session | undefined> {
   await load();
-  for (const s of sessions.values()) if (s.tabIds.includes(tabId)) return s;
-  return undefined;
+  return tabOwner(tabId);
 }
 
 export async function persist(): Promise<void> {
@@ -221,6 +221,9 @@ const withGroupLock = createKeyedQueue();
  * thread's only tab stays where it is; the group appears once it has a second tab.
  */
 export async function addTab(s: Session, tabId: number, opts: { opened?: boolean } = {}): Promise<void> {
+  // Reserve synchronously. Two agents can finish looking up the same unclaimed tab together.
+  const owner = tabOwner(tabId);
+  if (owner && owner.id !== s.id) throw new ActionError("Another agent is already using that tab.", "ownership_conflict");
   if (!s.tabIds.includes(tabId)) s.tabIds.push(tabId);
   ensureIdentity(s);
   await markTab(s, tabId);

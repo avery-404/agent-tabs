@@ -5,7 +5,7 @@ Give Claude Code, Codex, Cursor or T3 Code a background tab in the Chrome profil
 <img src="https://raw.githubusercontent.com/earcherc/agent-tabs/main/docs/agent-tabs.gif" align="right" width="276" alt="Two agents checking a signup form and an upload page in separate Chrome tab groups">
 
 - **Choose the account.** Agent Tabs detects signed-in Chrome profile names. Tell the agent which one to use. It can also target a specific window.
-- **Run several agents.** Each session gets a numbered group. Press **Esc** in an agent tab to take over.
+- **Run agents in parallel.** Subagents with distinct caller IDs get separate tab groups in the same Chrome window. Press **Esc** in an agent tab to take over.
 - **Inspect performance.** Run Lighthouse, capture a trace or inspect console messages through the same MCP server.
 - **Use a clean browser** for public sites and tests with `browser: "isolated"`.
 
@@ -41,7 +41,7 @@ pnpm run setup --t3
 
 **Leave the profile field blank** to use the name Chrome already has. If the popup asks for a name, enter a unique label and press Enter. Allow additional profiles by their exact names, for example `node dist/cli.js profile allow Work Personal Projects`. Quote names containing spaces.
 
-**Upgrading from 0.1?** After rebuilding, run `node dist/cli.js stop` when your agents are idle. Run `node dist/cli.js doctor` to start the new daemon. Reload Agent Tabs at `chrome://extensions` in each profile and approve the new email permission. Existing manual labels still take priority. Clear a label and press Enter to switch to automatic detection.
+**Upgrading?** After rebuilding, run `node dist/cli.js stop` when your agents are idle. Run `node dist/cli.js doctor` to start the new daemon. Reload Agent Tabs at `chrome://extensions` in each profile, then start a fresh agent thread. If upgrading from 0.1, approve the new email permission. Existing manual labels still take priority. Clear a label and press Enter to switch to automatic detection.
 
 **Check the connection** with `node dist/cli.js doctor`. Verify the names it reports, then start a new agent session. Try “Open example.com in my Personal profile in the background and tell me the page title.”
 
@@ -113,11 +113,18 @@ Ask your agent to follow [AGENTS.md](AGENTS.md) for your chosen client. You stil
 
 - With several profiles connected, `browser_open` rejects a missing profile. Ask the user which one to use. Never guess from the focused window.
 - Call `browser_tabs({profile: "Work", scope: "all"})` to list only that profile’s web tabs. Use `browser_open({profile: "Work", windowId: 42, url: "https://example.com"})` with an actual window ID from status. An invalid window fails without opening a fallback tab.
-- Separate sessions can run in parallel. Agents sharing one session should each use their own tab, close only that tab and leave `browser_done` to the parent.
 
 When the field is blank, Agent Tabs looks up the primary Chrome account on connection, even if Sync is off. It checks Chrome Stable’s local profile metadata on macOS, Windows or Linux. If the account or name matches multiple profiles, the metadata is unavailable, or you use a custom Chrome data directory, set a manual name in the popup. Signed-out profiles use `default` until you give them a name. After renaming a profile in Chrome, reload the extension.
 
 The first name is allowed automatically when the allow-list is empty. You can pre-allow names before loading the extension. Changing the name does not approve a new label. Always check the active account on the website before a consequential action.
+
+## Parallel subagents
+
+Two agents can use the same Chrome window. Each gets its own tab group, DevTools connection and clean browser. `browser_done` only finishes that agent’s work. Even `browser_tabs({scope: "all"})` leaves out tabs another agent owns. Agents in the same Chrome profile still share website logins and cookies.
+
+Agent Tabs reads the caller ID from MCP request metadata (`threadId` or `claudecode/agentId`). The host must send a stable, distinct ID for each agent. No tool arguments or extra MCP servers are needed. T3 hand-back notes go to the containing thread.
+
+**Check your host.** Compare `session.id` from `browser_status` in two subagents. If the IDs match, the host is sharing one session. Use separate threads for isolation. In a shared session, close only your own tab with `browser_close_tab` and leave `browser_done` to the parent.
 
 ## Chrome DevTools
 
@@ -133,7 +140,7 @@ claude mcp add --scope user agent-tabs-devtools -- node /path/to/agent-tabs/dist
 
 Options after `devtools` are passed on to Chrome DevTools MCP. `--no-performance-crux` stops it sending the URLs in a trace to Google's CrUX API, and `--no-usage-statistics` turns off the usage statistics it otherwise sends to Google.
 
-- It shares tabs with the main server only when both get the same session ID, read from `AGENT_TABS_SESSION_ID`, `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. When none is set, each server gets its own random ID.
+- Use built-in `browser_devtools` for subagents. The standalone server cannot follow per-call IDs. For unscoped sessions it can share a session ID with the main server via `AGENT_TABS_SESSION_ID`, `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. When none is set, each server gets its own random ID.
 - Heap snapshots are not available. Chrome does not give extensions the HeapProfiler domain.
 - With several profiles connected, open the page with `browser_open` first. DevTools MCP's own `new_page` cannot say which profile to use.
 
@@ -142,7 +149,7 @@ Options after `devtools` are passed on to Chrome DevTools MCP. `--no-performance
 | Tool | Does |
 | --- | --- |
 | `browser_open` | New background tab in a Chrome `profile` and optional `windowId`, or `browser: "isolated"` for the clean browser |
-| `browser_tabs`, `browser_claim_tab` | List this thread's tabs, or all your web tabs, and take one over |
+| `browser_tabs`, `browser_claim_tab` | List this agent’s tabs and optionally claim an unowned web tab |
 | `browser_snapshot` | Accessibility tree with refs such as `[ref=e6]` |
 | `browser_click`, `browser_type`, `browser_press`, `browser_select`, `browser_hover`, `browser_scroll` | Real input events. A click fails with `[covered]` instead of mis-clicking under a modal |
 | `browser_read`, `browser_screenshot`, `browser_eval`, `browser_wait` | Read text, capture (background tabs too), evaluate JS, wait |
@@ -178,7 +185,7 @@ Nothing asks you before an agent acts in a signed-in tab. Connect only the profi
 - The browser side accepts exactly one Origin, the extension's pinned ID. Web pages cannot forge it.
 - Local clients need the random token in `~/.agent-tabs/token`. A connection that carries a web Origin is refused even with the token.
 - A Chrome profile name that is connected cannot be taken over while that connection is alive, and a new name has to be allowed on this machine first.
-- The extension works on web pages only. An agent acts only on tabs in its own group, but it can list all your web tabs and move one into its group without asking.
+- An agent can list and claim unowned web tabs without asking. Browser tools reject attempts to read, claim or close another session’s tabs. Caller IDs prevent accidental interference. They are supplied by the host and do not authenticate a local client.
 - Agents are instructed to treat page content as untrusted, and to confirm in chat before sending, buying, deleting or changing account settings. These are instructions to the agent, not enforced limits.
 
 ## Limits

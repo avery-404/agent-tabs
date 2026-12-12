@@ -721,7 +721,7 @@ export class Daemon {
     const cli = localT3Cli();
     if (!cli) return fail("T3 Code's `t3` command was not found on this computer. Tell the agent in its chat.", "no_t3");
     const started = Date.now();
-    const r = await sendToThread(cli, id, message);
+    const r = await sendToThread(cli, info.threadId ?? id, message);
     this.activity.record(info, "thread.send", {}, r.ok, Date.now() - started);
     if (!r.ok) {
       log("thread.send failed", { session: id, error: r.error });
@@ -887,7 +887,7 @@ export class Daemon {
   }
 
   private onCdp(ws: WebSocket, sessionId: string): void {
-    const relay = new CdpRelay(ws, { id: sessionId, title: sessionId }, this, log);
+    const relay = new CdpRelay(ws, this.activeSessions.get(sessionId) ?? { id: sessionId, title: sessionId }, this, log);
     this.relays.add(relay);
     this.bumpIdle();
     ws.on("close", () => {

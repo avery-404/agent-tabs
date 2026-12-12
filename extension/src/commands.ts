@@ -8,6 +8,7 @@ import { parseKey } from "./keys";
 import {
   ActionError,
   addTab,
+  allSessions,
   assertOwnsTab,
   assertUsableTab,
   assertWebUrl,
@@ -18,7 +19,6 @@ import {
   persist,
   placeForNewTab,
   renameSession,
-  sessionForTab,
   setHandback,
   takeInterrupt,
   threadColorHex,
@@ -286,7 +286,7 @@ export async function handBack(s: Session, note: string): Promise<{ sent: true }
   if (!daemonAsk) throw new ActionError("Agent Tabs is not connected to its bridge.", "no_daemon");
   const tab = await chrome.tabs.get(hb.tabId).catch(() => undefined);
   const message = handbackMessage(hb.tabId, tab?.title, tab?.url, String(note ?? "").slice(0, NOTE_MAX));
-  const r = await daemonAsk({ id: s.id, title: s.title, ...(s.link ? { link: s.link } : {}) }, "thread.send", { message });
+  const r = await daemonAsk({ id: s.id, title: s.title, link: s.link, threadId: s.threadId }, "thread.send", { message });
   if (r.error) throw new ActionError(r.error.message, r.error.code);
   await handedBack(s);
   await overlay(hb.tabId, "handedBack", `Sent to agent${s.num ? ` #${s.num}` : ""}. It takes it from here.`);
@@ -1050,7 +1050,8 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     if (p.scope === "all") {
       // Only web tabs: browser pages cannot be claimed, so there is no reason to show them.
       const tabs = await chrome.tabs.query({ windowType: "normal" });
-      return tabs.filter((t) => isWebUrl(t.url || t.pendingUrl || "")).map((t) => tabInfo(t, s));
+      const reserved = new Set((await allSessions()).filter(owner => owner.id !== s.id).flatMap(owner => owner.tabIds));
+      return tabs.filter(t => !reserved.has(t.id!) && isWebUrl(t.url || t.pendingUrl || "")).map(t => tabInfo(t, s));
     }
     const tabs = await Promise.all(s.tabIds.map((id) => chrome.tabs.get(id).catch(() => undefined)));
     return tabs.filter(Boolean).map((t) => tabInfo(t!, s));
@@ -1088,8 +1089,6 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
     const tab = await chrome.tabs.get(tabId).catch(() => {
       throw new ActionError(`Tab ${tabId} does not exist.`, "tab_closed");
     });
-    const owner = await sessionForTab(tabId);
-    if (owner && owner.id !== s.id) throw new ActionError("Another agent is already using that tab.", "ownership_conflict");
     const url = tab.url || tab.pendingUrl || "";
     if (!isWebUrl(url)) throw new ActionError(notWebPageMessage(url), "restricted");
     await addTab(s, tabId);

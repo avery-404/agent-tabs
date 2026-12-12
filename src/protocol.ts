@@ -6,10 +6,12 @@ export const DEFAULT_PORT = 47723;
 /** Stable ID derived from the public key pinned in extension/manifest.json. */
 export const EXTENSION_ID = "pmpopmhcfjedcelgbmllmfjomgjkemnl";
 
-/** One agent thread. Each session gets its own Chrome tab group. */
+/** One browser owner. Several may belong to one host thread. */
 export interface SessionInfo {
   id: string;
   title: string;
+  /** T3 destination for hand-back notes when the browser owner has a separate ID. */
+  threadId?: string;
   /** Link to the thread in T3 Code, when known (shown in the popup and on the page pill). */
   link?: string;
 }

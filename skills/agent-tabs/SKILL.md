@@ -1,6 +1,6 @@
 ---
 name: agent-tabs
-description: Use the user's own Chrome (signed in, web pages only, in a tab group per thread) or a separate isolated Chrome to do things on the web for the user, through the agent-tabs MCP tools (browser_open, browser_snapshot, browser_click, ...). Use when the user asks you to do something in their browser, on a website, in a web app they are logged into, or to check a page visually.
+description: Use the user's own Chrome (signed in, web pages only, in a tab group per session) or a separate isolated Chrome to do things on the web for the user, through the agent-tabs MCP tools (browser_open, browser_snapshot, browser_click, ...). Use when the user asks you to do something in their browser, on a website, in a web app they are logged into, or to check a page visually.
 ---
 
 # Agent Tabs
@@ -27,7 +27,7 @@ The user browser refuses anything that is not a web page: `chrome://` and other 
 6. `browser_read` for long text. `browser_screenshot` only when visuals matter or to show proof.
 7. A step only the user can do (log in, 2FA, a CAPTCHA, a choice that is theirs)? See **Handing a tab to the user** below.
 8. For diagnostics, call `browser_devtools({name: "list_pages"})` and pass the returned `pageId` in `args`. Call `browser_devtools({})` for schemas.
-9. When sharing a session with other agents, close only your own tab with `browser_close_tab` and let the parent finish the session. Otherwise use `browser_done({keepTabs: [...]})` when finished: keeps the tabs the user should look at and closes the rest. (If the thread is settled or archived first, its tabs are handed back to the user automatically, left open in a collapsed group.)
+9. Subagents with distinct `browser_status` session IDs each call `browser_done({keepTabs: [...]})` to finish their own work. Keep tabs the user should look at. If the host shares one session ID or you cannot tell, close only your own tabs with `browser_close_tab` and let the parent finish the session. (If the thread is settled or archived first, its tabs are handed back to the user automatically, left open in a collapsed group.)
 
 Errors carry a code in brackets:
 - `[covered]`: something (a cookie banner or modal) is on top. Dismiss it, re-snapshot, retry.
@@ -61,13 +61,13 @@ When the user wants to watch, peek at or stop what you do in their Chrome from t
 
 ## Power mode: agent-browser on the user's real tabs
 
-`browser_cdp_url` returns a local Chrome DevTools Protocol URL scoped to this thread's tab group. Any CDP client can use it, so the full agent-browser command set works on the user's signed-in tabs:
+Use `browser_devtools` for diagnostics. For advanced control, `browser_cdp_url` returns a local Chrome DevTools Protocol URL for your tabs. Use the unique `--session` value from its `usage` field for every agent-browser command.
 
 ```sh
-agent-browser --session agent-user connect "<cdpUrl>"
-agent-browser --session agent-user tab list
-agent-browser --session agent-user snapshot -i
-agent-browser --session agent-user fill @e3 "hello"
+agent-browser --session "<session-from-usage>" connect "<cdpUrl>"
+agent-browser --session "<session-from-usage>" tab list
+agent-browser --session "<session-from-usage>" snapshot -i
+agent-browser --session "<session-from-usage>" fill @e3 "hello"
 ```
 
 Web pages only, Esc-to-stop and the tab group still apply. The URL contains a local secret: never print it into a web page or share it.
