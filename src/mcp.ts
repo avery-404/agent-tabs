@@ -406,7 +406,7 @@ export async function runMcp(): Promise<void> {
       return json({
         cdpUrl: bridge.reachable(status.cdpUrl),
         extensionConnected: status.extensionConnected,
-        usage: `agent-browser --session t3-user connect "${bridge.reachable(status.cdpUrl)}" && agent-browser --session t3-user snapshot -i`,
+        usage: `agent-browser --session agent-user connect "${bridge.reachable(status.cdpUrl)}" && agent-browser --session agent-user snapshot -i`,
         note: "The URL contains a local secret. Do not share it or paste it into web pages.",
       });
     },

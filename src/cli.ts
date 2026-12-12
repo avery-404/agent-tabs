@@ -16,7 +16,7 @@ const HELP = `agent-tabs ${VERSION}: let your coding agents use your browser
 Usage:
   agent-tabs install [--claude] [--codex] [--cursor]   Register the MCP server + skill (default: all found)
   agent-tabs uninstall                                 Remove registrations
-  agent-tabs doctor                                    Check the daemon, the extension and registrations
+  agent-tabs doctor                                    Check the daemon, the extension and its Chrome profiles
   agent-tabs cdp-url [--session <id>]                  Print a CDP URL for \`agent-browser connect\`
   agent-tabs extension-path                            Print the unpacked extension folder
   agent-tabs reload-extension                          Make Chrome load the freshly built extension
@@ -276,7 +276,7 @@ async function remoteLinkCommand(args: string[]): Promise<void> {
   // Asked for, not an argument by default: arguments end up in shell history and process lists.
   const token = (args[1] ?? process.env.AGENT_TABS_TOKEN ?? (await readLine("Token (from `agent-tabs remote` on the Chrome machine): "))).trim();
   if (!/^[0-9a-f]{64}$/i.test(token)) {
-    console.log("✗ That does not look like a Agent Tabs token (64 hex characters).");
+    console.log("✗ That does not look like an Agent Tabs token (64 hex characters).");
     process.exitCode = 1;
     return;
   }
