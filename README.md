@@ -2,7 +2,7 @@
 
 Give Claude Code, Codex, Cursor or T3 Code a background tab in the Chrome profile you already use. Keep typing in your own tab while agents work in separate tab groups.
 
-<img src="docs/agent-tabs.gif" align="right" width="276" alt="Two agents checking a signup form and an upload page in separate Chrome tab groups">
+<img src="https://raw.githubusercontent.com/earcherc/agent-tabs/main/docs/agent-tabs.gif" align="right" width="276" alt="Two agents checking a signup form and an upload page in separate Chrome tab groups">
 
 - **Choose the account.** Name your Chrome profiles and tell the agent which one to use. It can also target a specific window.
 - **Run several agents.** Each session gets a numbered group. Press **Esc** in an agent tab to take over.
@@ -13,7 +13,17 @@ The extension can list and control signed-in web tabs without a per-action promp
 
 ## Install
 
-You need Node.js 22.12+ (24 recommended), [pnpm](https://pnpm.io/installation) and Chrome. Use Chrome 125+ for cross-origin frames. Install from source until the npm package and Chrome Web Store listing are available.
+Use Node.js 22.12+ (24 recommended), Git and Chrome. Cross-origin frames require Chrome 125+. Install directly from GitHub with npm in a dedicated folder on macOS or Linux.
+
+```sh
+npm install --prefix ~/.agent-tabs/app git+https://github.com/earcherc/agent-tabs.git && ~/.agent-tabs/app/node_modules/.bin/agent-tabs install --t3
+```
+
+Keep that folder in place. Use `~/.agent-tabs/app/node_modules/.bin/agent-tabs` wherever the source instructions below say `node dist/cli.js`. This is a Git install. There is no npm registry package or Chrome Web Store listing yet.
+
+<details>
+<summary>Build from a checkout with pnpm instead</summary>
+
 
 ```sh
 git clone https://github.com/earcherc/agent-tabs
@@ -21,7 +31,9 @@ cd agent-tabs
 pnpm run setup --t3
 ```
 
-**Pick your client.** `--t3` builds the project and prints the command and arguments to add in T3 Code’s MCP settings. For automatic registration use `--claude`, `--codex` or `--cursor` instead. With no flags, setup registers every supported client it detects. Keep this folder in place.
+</details>
+
+**Pick your client.** `--t3` prints the command and arguments to add in T3 Code’s MCP settings. For automatic registration use `--claude`, `--codex` or `--cursor` instead. With no flags, setup registers every supported client it detects.
 
 <br clear="right">
 
@@ -144,7 +156,7 @@ The isolated browser is driven by [agent-browser](https://github.com/vercel-labs
 
 | Command | What it does |
 | --- | --- |
-| `node dist/cli.js install [--claude] [--codex] [--cursor]` | Register the MCP server and skill (default: every agent found) |
+| `node dist/cli.js install [--claude] [--codex] [--cursor]` | Register clients (default: all detected). Use `--t3` alone to print the T3 Code entry |
 | `node dist/cli.js uninstall` | Remove the registrations and skills. Remove the extension in `chrome://extensions` yourself |
 | `node dist/cli.js doctor` | Check the daemon, the extension and the connected profiles |
 | `node dist/cli.js profile allow <name> [name...]` | Allow named Chrome profiles |

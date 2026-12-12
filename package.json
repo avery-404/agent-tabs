@@ -20,7 +20,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "setup": "pnpm install --frozen-lockfile && node dist/cli.js install",
+    "setup": "pnpm install --frozen-lockfile && pnpm run build && node dist/cli.js install",
     "prepare": "node scripts/build.mjs",
     "reload": "node scripts/build.mjs && node dist/cli.js reload-extension",
     "dev": "node scripts/build.mjs --watch",
