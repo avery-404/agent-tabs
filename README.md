@@ -1,5 +1,9 @@
 # Agent Tabs
 
+> **這個 fork 的差異：** AI 只能看見並操作它自己開的分頁（以及這些分頁的頁面開出的新分頁）。你原有的分頁不會被列出、搜尋、讀取或認領；`browser_claim_tab` 工具已移除。不自動跟隨上游更新。以下其餘內容沿用上游英文說明。
+>
+> **What this fork changes:** agents can only see and act on tabs they opened themselves (and tabs those pages open). Your existing tabs cannot be listed, searched, read or claimed; the `browser_claim_tab` tool is removed. It does not follow upstream automatically. The rest of this README is upstream's.
+
 Give Claude Code, Codex, Cursor or T3 Code a background tab in the Chrome profile you already use. Keep typing in your own tab while agents work in separate tab groups.
 
 <img src="https://raw.githubusercontent.com/earcherc/agent-tabs/main/docs/agent-tabs.gif" align="right" width="276" alt="Two agents checking a signup form and an upload page in separate Chrome tab groups">
@@ -9,7 +13,7 @@ Give Claude Code, Codex, Cursor or T3 Code a background tab in the Chrome profil
 - **Inspect performance.** Run Lighthouse, capture a trace or inspect console messages through the same MCP server.
 - **Use a clean browser** for public sites and tests with `browser: "isolated"`.
 
-The extension can list and control signed-in web tabs without a per-action prompt. Only load it in profiles you want agents to use. [Read the security model](#security-model).
+Agents act in the tabs they open, using that profile's sign-ins, without a per-action prompt. Only load it in profiles you want agents to use. [Read the security model](#security-model).
 
 ## Install
 
