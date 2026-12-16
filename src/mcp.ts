@@ -22,13 +22,13 @@ import { VERSION } from "./version.js";
 export const INSTRUCTIONS = `Agent Tabs lets you use a web browser for the user.
 
 Two browsers:
-- "user" (default): the user's own Chrome, with their sign-ins. Tabs you open go straight into a tab group named after this thread, in the background. There are no permission prompts: opening pages, listing the user's web tabs, taking one over and uploads just happen. Web pages only (http/https, localhost included): browser pages such as chrome://, extension pages, local files and the Web Store are refused. The user can press Esc on your tab at any time to take control back.
+- "user" (default): the user's own Chrome, with their sign-ins. Tabs you open go straight into a tab group named after this thread, in the background. There are no permission prompts: opening pages and uploads just happen. This build only lets you see and use the tabs this thread opened; you cannot list, search, read or take over the user's other tabs. Web pages only (http/https, localhost included): browser pages such as chrome://, extension pages, local files and the Web Store are refused. The user can press Esc on your tab at any time to take control back.
 - "isolated": a separate clean Chrome (agent-browser). No logins. Use it for public pages, testing local dev servers, and anything that does not need the user's accounts.
 
 Chrome profiles: the user may have several connected (for example "work" and "personal"), each with its own tabs and sign-ins. browser_status lists them, and every tab says which profile it is in. With more than one connected, browser_open needs profile: use the one the user named, and if they did not name one, ask them. Never pick a profile yourself.
 
 Core loop:
-1. If a tab might already be open, use browser_tabs with scope="all" and query before opening another. Pass content=true only for a page-text search. Claim a relevant tab or use browser_open.
+1. browser_tabs lists only this thread's own tabs. If the page you need is not open there, open it with browser_open; a tab the user already has open cannot be claimed.
 2. browser_snapshot -> read the page as an accessibility tree. Interactive elements carry refs like [ref=e5].
 3. Act with the ref: browser_click / browser_type / browser_select / browser_press.
 4. Snapshot again after changes. Use changesOnly=true for a compact update. If an action fails, inspect the new page and verify the outcome before taking any further action.
@@ -236,7 +236,7 @@ export async function runMcp(): Promise<void> {
       url: z.string().describe("URL to open; a bare domain gets https://"),
       browser: z.enum(["user", "isolated"]).optional().describe("Default 'user'."),
       profile: z.string().optional().describe("Which of the user's Chrome profiles to open it in (a label from browser_status). Needed when several are connected."),
-      windowId: z.number().int().positive().optional().describe("Open in this normal Chrome window, from browser_tabs or browser_status. Defaults to the group window or last used window."),
+      windowId: z.number().int().positive().optional().describe("Open in this normal Chrome window, from browser_status. Defaults to the group window or last used window."),
       focus: z.boolean().optional().describe("Bring the tab to the front (user browser). Default false: work in the background."),
       headed: z.boolean().optional().describe("Show the isolated browser window instead of running headless."),
     },
@@ -252,27 +252,19 @@ export async function runMcp(): Promise<void> {
 
   tool(
     "browser_tabs",
-    "List tabs. scope='mine' (default): tabs this thread controls in both browsers. scope='all': your tabs and unclaimed web tabs in Chrome. Other agents' tabs stay hidden.",
+    "List this thread's own tabs in both browsers. The user's other tabs are not visible here: open a page you need with browser_open.",
     {
-      scope: z.enum(["mine", "all"]).optional(),
-      query: z.string().trim().min(1).max(256).optional().describe("Case-insensitive title or URL search. Use scope=all to discover existing tabs."),
-      content: z.boolean().optional().describe("Also search visible text in loaded Chrome tabs. Requires query. No page text is returned."),
+      query: z.string().trim().min(1).max(256).optional().describe("Case-insensitive title or URL search among this thread's own tabs."),
+      content: z.boolean().optional().describe("Also search visible text in this thread's loaded Chrome tabs. Requires query. No page text is returned."),
       profile: z.string().optional().describe("Only list this Chrome profile. Omit for all connected profiles."),
     },
-    async ({ scope, profile, query, content }, { callUser, isolated }) => {
+    async ({ profile, query, content }, { callUser, isolated }) => {
       if (content && !query) throw new Error("Content search needs a query.");
-      const user = (await callUser<TabInfo[]>("tabs.list", { profile, query, content, scope: scope === "all" ? "all" : "session" })).map(userTab);
-      const iso = profile || scope === "all" ? [] : (await isolated.tabs()).map((t) => ({ tab: `iso:${t.id}`, browser: "isolated", url: t.url, title: t.title, active: t.active, mine: true }));
+      const user = (await callUser<TabInfo[]>("tabs.list", { profile, query, content })).map(userTab);
+      const iso = profile ? [] : (await isolated.tabs()).map((t) => ({ tab: `iso:${t.id}`, browser: "isolated", url: t.url, title: t.title, active: t.active, mine: true }));
       const term = query?.toLowerCase();
       return json([...user, ...iso.filter(t => !term || t.url.toLowerCase().includes(term) || t.title.toLowerCase().includes(term))]);
     },
-  );
-
-  tool(
-    "browser_claim_tab",
-    "Take over a web tab the user already has open (from browser_tabs scope='all'). It moves into this thread's tab group.",
-    { tab: z.number().describe("Chrome tab id") },
-    async ({ tab }, { callUser }) => json(userTab(await callUser<TabInfo>("tabs.claim", { tabId: tab }))),
   );
 
   tool(
@@ -532,8 +524,8 @@ export async function runMcp(): Promise<void> {
     "Inspect this session's Chrome tabs. Open a tab first. Omit name to get diagnostic tool schemas. Use list_pages and pass its pageId in args for page-specific inspections.",
     { name: z.enum(inspections).optional(), args: z.record(z.string(), z.unknown()).optional() },
     async ({ name, args }, { callUser, getDiagnostics }) => {
-      const tabs = await callUser<TabInfo[]>("tabs.list", { scope: "session" });
-      if (!tabs.length) throw new Error("Open or claim a Chrome tab in this session first.");
+      const tabs = await callUser<TabInfo[]>("tabs.list", {});
+      if (!tabs.length) throw new Error("Open a Chrome tab in this session first.");
       const client = await getDiagnostics();
       if (!name) {
         const { tools } = await client.listTools();

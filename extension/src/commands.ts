@@ -3,13 +3,11 @@
 
 import type { ResponseMessage, SessionInfo, TabInfo } from "../../src/protocol";
 import { attach, busyCount, detach, detachIdle, isAttached, markBusy, onBeforeDetach, onCdpEvent, onDocumentReplaced, send } from "./cdp";
-import { currentRecording } from "./recording";
 import { phoneScreen, type PhoneScreen } from "./phone";
 import { parseKey } from "./keys";
 import {
   ActionError,
   addTab,
-  allSessions,
   assertOwnsTab,
   assertUsableTab,
   assertWebUrl,
@@ -20,7 +18,6 @@ import {
   persist,
   placeForNewTab,
   renameSession,
-  sessionForTab,
   setHandback,
   takeInterrupt,
   threadColorHex,
@@ -32,7 +29,7 @@ import { handbackMessage, NOTE_MAX } from "./handback";
 import { threadGroupTitle } from "./identity";
 import { createQueue } from "./serial";
 import { formatAXTree, RefAllocator, type AXNode, type RefTarget } from "./snapshot";
-import { isWebUrl, normalizeUrl, notWebPageMessage } from "./urls";
+import { isWebUrl, normalizeUrl } from "./urls";
 
 type Params = Record<string, any>;
 
@@ -1061,18 +1058,15 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
 
   async "tabs.list"(s, p) {
     await takeInterrupt(s);
-    const all = p.scope === "all";
-    const tabs = all ? await chrome.tabs.query({ windowType: "normal" })
-      : await Promise.all(s.tabIds.map(id => chrome.tabs.get(id).catch(() => undefined)));
-    const reserved = new Set((await allSessions()).filter(owner => owner.id !== s.id).flatMap(owner => owner.tabIds));
-    const recording = await currentRecording();
-    if (recording?.active) reserved.add(recording.tabId);
-    const available = tabs.filter((t): t is chrome.tabs.Tab => !!t && !reserved.has(t.id!) && (!all || isWebUrl(t.pendingUrl || t.url || "")));
+    // 本分支只讓代理看見自己開的分頁：一律忽略 p.scope，也不查詢使用者的其他分頁。
+    const available = (await Promise.all(s.tabIds.map(id => chrome.tabs.get(id).catch(() => undefined))))
+      .filter((t): t is chrome.tabs.Tab => !!t);
     const query = String(p.query ?? "").toLowerCase();
     if (!query) return available.map(t => tabInfo(t, s));
 
     // Search titles and URLs first. Only inject on request, in small batches, and
-    // return a boolean from the page so its text never leaves the tab.
+    // return a boolean from the page so its text never leaves the tab. Only this session's
+    // own tabs are searched: the user's other tabs are never touched.
     const matches: TabInfo[] = [];
     const remaining: chrome.tabs.Tab[] = [];
     for (const t of available) {
@@ -1084,8 +1078,6 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
       await takeInterrupt(s);
       const batch = remaining.slice(i, i + 4);
       const found = await Promise.all(batch.map(async t => {
-        const owner = await sessionForTab(t.id!);
-        if (owner && owner !== s) return false;
         const [hit] = await chrome.scripting.executeScript({
           target: { tabId: t.id! },
           func: (needle, url) => location.href === url && document.body?.innerText.toLowerCase().includes(needle),
@@ -1126,18 +1118,12 @@ export const handlers: Record<string, (s: Session, p: Params) => Promise<unknown
 
   async "tabs.claim"(s, p) {
     await takeInterrupt(s);
-    const tabId = Number(p.tabId);
-    const tab = await chrome.tabs.get(tabId).catch(() => {
-      throw new ActionError(`Tab ${tabId} does not exist.`, "tab_closed");
-    });
-    const url = tab.url || tab.pendingUrl || "";
-    if (!isWebUrl(url)) throw new ActionError(notWebPageMessage(url), "restricted");
-    const recording = await currentRecording();
-    if (recording?.active && recording.tabId === tabId) throw new ActionError("The user is recording this tab.", "ownership_conflict");
-    await addTab(s, tabId);
-    await attach(tabId);
-    await showOverlay(tabId, s);
-    return tabInfo(await chrome.tabs.get(tabId), s);
+    // 本分支停用「接手使用者分頁」：代理只能操作自己用 browser_open 開的分頁。
+    throw new ActionError(
+      `Taking over the user's tabs is disabled in this build (tab ${Number(p.tabId)} was not claimed). ` +
+        "Open a new tab with browser_open instead; it joins this thread's tab group.",
+      "claim_disabled",
+    );
   },
 
   async "tabs.close"(s, p) {

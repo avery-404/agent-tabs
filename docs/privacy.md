@@ -1,6 +1,6 @@
 # Agent Tabs privacy disclosure
 
-Agent Tabs connects Chrome to a companion process on your computer. Only connect agents and profiles you trust. Once connected, an agent can see available web tabs, claim them, read and change their content, upload files and use existing sign-ins. The agent or its provider can receive URLs, page text, screenshots, network details and other tool results. Its data policies apply to those results.
+Agent Tabs connects Chrome to a companion process on your computer. Only connect agents and profiles you trust. Once connected, an agent can open web tabs, read and change the content of tabs it opened, upload files and use existing sign-ins. This build does not let agents list, read or claim tabs the user opened themselves. The agent or its provider can receive URLs, page text, screenshots, network details and other tool results. Its data policies apply to those results.
 
 For automatic profile names, the extension requests Chrome identity access and discards the email. A hash of the account ID goes to the local companion for matching against Chrome’s profile metadata. Agents see the resulting label. A manual label skips the lookup.
 

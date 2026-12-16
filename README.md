@@ -128,7 +128,7 @@ Agent Tabs reads the caller ID from MCP request metadata (`threadId` or `claudec
 
 ## Find tabs and follow changes
 
-- Search before navigating. `browser_tabs({scope: "all", query: "deploy"})` finds titles and URLs across connected profiles. Add `profile` to narrow it. With `content: true` the extension also searches rendered text in loaded top-level pages. It skips discarded or inaccessible pages and returns tab metadata, never the matching text. Searching does not claim a tab.
+- Search before navigating. `browser_tabs({query: "deploy"})` finds titles and URLs among this thread's own tabs across connected profiles. Add `profile` to narrow it. With `content: true` the extension also searches rendered text in this thread's loaded tabs. It skips discarded or inaccessible pages and returns tab metadata, never the matching text. This build does not list, search or claim tabs the thread did not open.
 - After a full `browser_snapshot({tab})`, pass `changesOnly: true` on later snapshots. Line edits use the previous snapshot’s original line numbers. Apply them from the bottom up. A different URL, title or scope starts a fresh baseline. Omit the option to resynchronise at any time.
 - On a stale ref, the server returns fresh interactive controls alongside the error. Verify the target before continuing. After a disconnect, the server retries supported reads once. A lost action reply can mean the action already succeeded. Check the result before deciding whether to act again.
 
@@ -148,7 +148,7 @@ Recording is started only in the popup. The draft stays in Chrome session storag
 
 ## Chrome DevTools
 
-The built-in `browser_devtools` tool starts Chrome DevTools MCP on demand with usage statistics and CrUX lookups disabled. Open or claim a tab first. Use `browser_devtools({name: "list_pages"})`, then pass the returned page ID in `args`. For example, `browser_devtools({name: "list_console_messages", args: {pageId: 1}})`. Call it without arguments for the available schemas.
+The built-in `browser_devtools` tool starts Chrome DevTools MCP on demand with usage statistics and CrUX lookups disabled. Open a tab first. Use `browser_devtools({name: "list_pages"})`, then pass the returned page ID in `args`. For example, `browser_devtools({name: "list_console_messages", args: {pageId: 1}})`. Call it without arguments for the available schemas.
 
 ### Optional standalone server
 
@@ -169,7 +169,7 @@ Options after `devtools` are passed on to Chrome DevTools MCP. `--no-performance
 | Tool | Does |
 | --- | --- |
 | `browser_open` | New background tab in a Chrome `profile` and optional `windowId`, or `browser: "isolated"` for the clean browser |
-| `browser_tabs`, `browser_claim_tab` | Find tabs by title, URL or page text and optionally claim an unowned web tab |
+| `browser_tabs` | Find this thread's own tabs by title, URL or page text |
 | `browser_snapshot` | Accessibility tree with refs such as `[ref=e6]` |
 | `browser_click`, `browser_type`, `browser_press`, `browser_select`, `browser_hover`, `browser_scroll` | Real input events. A click fails with `[covered]` instead of mis-clicking under a modal |
 | `browser_read`, `browser_screenshot`, `browser_eval`, `browser_wait` | Read text, capture (background tabs too), evaluate JS, wait |
@@ -206,7 +206,7 @@ Nothing asks you before an agent acts in a signed-in tab. Connect only the profi
 - The browser side accepts exactly one Origin, the extension's pinned ID. Web pages cannot forge it.
 - Local clients need the random token in `~/.agent-tabs/token`. A connection that carries a web Origin is refused even with the token.
 - A Chrome profile name that is connected cannot be taken over while that connection is alive, and a new name has to be allowed on this machine first.
-- An agent can list and claim unowned web tabs without asking. Browser tools reject attempts to read, claim or close another session’s tabs. Caller IDs prevent accidental interference. They are supplied by the host and do not authenticate a local client.
+- In this build an agent can only see and act on tabs it opened itself (with `browser_open` or tabs opened from them). Browser tools reject attempts to list, search, read, claim or close the user's other tabs or another session's tabs. Caller IDs prevent accidental interference. They are supplied by the host and do not authenticate a local client.
 - Agents are instructed to treat page content as untrusted, and to confirm in chat before sending, buying, deleting or changing account settings. These are instructions to the agent, not enforced limits.
 
 ## Limits

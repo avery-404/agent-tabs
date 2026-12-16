@@ -9,7 +9,7 @@ The `agent-tabs` MCP server gives you two browsers behind one set of `browser_*`
 
 | Browser | When | Notes |
 | --- | --- | --- |
-| `user` (default) | Anything that needs the user's accounts: Gmail, LinkedIn, dashboards, internal tools, or a local dev server the user wants to see in their own Chrome | The user's real Chrome. `browser_open` just opens the page, in the background, inside a tab group named after this thread. There are no permission prompts (opening sites, listing or claiming the user's web tabs, uploads). Web pages only (http/https, localhost included). The user can press **Esc** to take over at any time. |
+| `user` (default) | Anything that needs the user's accounts: Gmail, LinkedIn, dashboards, internal tools, or a local dev server the user wants to see in their own Chrome | The user's real Chrome. `browser_open` just opens the page, in the background, inside a tab group named after this thread. There are no permission prompts (opening sites and uploads just happen). You only see and control the tabs this thread opened; the user's other tabs cannot be listed, searched, read or claimed. Web pages only (http/https, localhost included). The user can press **Esc** to take over at any time. |
 | `isolated` | Public pages, local dev servers, testing, scraping | A clean, separate Chrome run by Vercel's agent-browser. No cookies, headless unless `headed: true`. |
 
 Prefer a real API, CLI or MCP integration over the browser when one exists.
@@ -18,14 +18,14 @@ The user browser refuses anything that is not a web page: `chrome://` and other 
 
 ## Discovery, changes and recovery
 
-- Reuse a relevant tab with `browser_tabs({scope: "all", query, profile})`. Search titles and URLs first. Use `content: true` only if inspecting page text is in scope. Claim the intended result and verify the account.
+- Find your own tabs with `browser_tabs({query, profile})`; it lists only tabs this thread opened. Search titles and URLs first. Use `content: true` only if inspecting page text is in scope. If the page you need is not one of your tabs, open it with `browser_open`.
 - After a full snapshot, request `changesOnly: true` for small edits. Use a full snapshot after losing context. On `stale_ref` read the returned controls and verify the target. Never blindly retry a submission or an action with an unknown outcome.
 - Start `browser_monitor({action: "start", tab, text})` for a live dashboard or job. Keep the session open, do other work and call `browser_monitor({action: "wait", tab})` once. Check the final state. Cancel watches you no longer need.
 
 ## Loop
 
 1. The tab group is named automatically (after the thread in T3 Code, otherwise after the project folder). Only call `browser_name_session({title})` if the user wants another name.
-2. `browser_open({url})`, or `browser_tabs({scope: "all"})` + `browser_claim_tab({tab})` to work in a tab the user already has open.
+2. `browser_open({url})` to open the page in your own tab group. Tabs the user already has open cannot be claimed.
    If the user has several Chrome profiles connected (`browser_status` lists them), pass `profile` to `browser_open`. Use the one the user named; if they did not name one, ask them. Never pick one yourself. Use the exact reported label, including case. If the name is missing or ambiguous, ask the user to check the popup and set a unique override. Filter `browser_tabs` by that profile. For a requested window, take `windowId` from `browser_status` and pass it to `browser_open`. Leave focus off unless requested.
 3. `browser_snapshot({tab})` (add `interactive: true` for a shorter list). Lines look like `- button "Send" [ref=e6]`.
 4. Act with refs: `browser_click`, `browser_type` (`submit: true` presses Enter), `browser_select`, `browser_press`, `browser_scroll`, `browser_hover`, `browser_upload`.

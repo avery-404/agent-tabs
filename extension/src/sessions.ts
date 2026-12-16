@@ -298,8 +298,9 @@ export async function removeTab(tabId: number): Promise<Session | undefined> {
 
 export function assertOwnsTab(s: Session, tabId: number): void {
   if (!s.tabIds.includes(tabId)) {
+    // 本分支不提供接手使用者分頁：只能操作自己開的分頁。
     throw new ActionError(
-      `Tab ${tabId} is not controlled by this thread. Use browser_tabs to list your tabs, or browser_claim_tab to ask the user for one of theirs.`,
+      `Tab ${tabId} is not controlled by this thread. Use browser_tabs to list your own tabs, or browser_open to open a new one.`,
       "not_owned",
     );
   }

@@ -91,7 +91,8 @@ export class CdpRelay {
   }
 
   private async refreshTabs(): Promise<TabInfo[]> {
-    const tabs = await this.ext<TabInfo[]>("tabs.list", { scope: "session" });
+    // tabs.list 現在一律只回本 session 自己的分頁（extension 端已強制）。
+    const tabs = await this.ext<TabInfo[]>("tabs.list", {});
     this.knownTabs = new Map(tabs.map((t) => [t.tabId, t]));
     return tabs;
   }
