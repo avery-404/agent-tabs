@@ -408,7 +408,8 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((d) => {
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.openerTabId === undefined || tab.id === undefined) return;
   noteChild(tab.id, tab.openerTabId, false);
-  void adoptChildTab(tab.id, tab.openerTabId);
+  // 這裡不把分頁併入代理群組：openerTabId 可能只是當下停在最前面的分頁，使用者自己開的分頁會被誤收。
+  // 併入只靠上面的 onCreatedNavigationTarget（確實由代理分頁的頁面開出）。
   // Activation is often reported before the opener is known: check again now that it is.
   // "Before" is the tab in front, unless the new tab already is (then the one before that).
   if (tab.active) {
