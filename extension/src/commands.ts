@@ -348,6 +348,9 @@ async function prepare(s: Session, tabId: number): Promise<chrome.tabs.Tab> {
   } else if (tookBack) {
     await showOverlay(tabId, s);
   }
+  // 背景分頁會丟掉滑鼠與鍵盤輸入（指令回報成功、網頁卻沒收到）；開啟焦點模擬後才收得到，
+  // 不會把分頁切到使用者面前。失敗不影響原本的操作。
+  await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }, undefined, 2_000).catch(() => {});
   return tab;
 }
 
